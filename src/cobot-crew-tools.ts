@@ -7,6 +7,7 @@ import { check, field } from './cobot-ledger.ts'
 import {
   executionCapabilities, executionFields, executionGuide, executionModel, listModels, modelProvider, requestFields, selectOwnerRequest, type OwnerRequest,
 } from './cobot-execution.ts'
+import { allowedModel, dispatchChoice, dispatchGuide, dispatchPolicy } from './cobot-dispatch-policy.ts'
 import type { Args } from './cobot-schedule.ts'
 import type { crewAutomations } from './crew-automations.ts'
 import { tokens } from './material.ts'
@@ -22,6 +23,7 @@ type Turn = {
   groupDelegate?: boolean
   files?: { workspace: string; path: string }[]
   onMutation?: () => void
+  onSupplement?: (taskId: string) => void
   signal: AbortSignal
   validate: () => void
   report: () => Promise<void>
@@ -37,10 +39,12 @@ const object = { type: 'object' }
 const privateTasks = ' Use results with a task ref for its projects and reports. ' +
   'Without a ref it reads the selected task or latest delivery. ' +
   'Use read with a project ref from results and optional offset to inspect the report if truncated. ' +
-  'Use supplement with an active task ref to save an update for follow-up. Sessions already running keep their instructions. ' +
+  'Use supplement with the matching active task ref for an answer or updated instructions. This resumes follow-up on completed work. ' +
   'For an adjustment, use continue directly with continueRef or a project ref marked canContinue in results. ' +
-  'For a direct request to inspect or apply worktree changes, use review with the project ref to open the owner’s review. ' +
-  'Use checkout, treeState, decision and sourceDirty in results to check delivery. A pending review has not applied changes. ' +
+  'To inspect or apply worktree changes, use review with the project ref to check readiness. Local edits alone do not imply a conflict. ' +
+  'Chat attaches a review link. Explain the next step in plain language. If ready, direct the owner there to confirm. ' +
+  'For a merge conflict, use continue to reconcile and test in the isolated worktree when the intended result is clear. ' +
+  'Preserve local edits and leave the original checkout and final merge to the owner. Ask only for a missing decision. ' +
   'Never dispatch for a status or results question.'
 
 const delegation = ' Delegate with a stable key and short title. ' +
@@ -60,6 +64,8 @@ export function assignmentPart(args: Args) {
 
 export async function executionOptions(memory: ProjectMemory, bot: CrewBot, args: Args) {
   check(args.team === undefined || typeof args.team === 'boolean', 'invalid_input')
+  const policy = dispatchPolicy(memory.state, bot.id)
+  if (policy) return { ...dispatchChoice(policy, args), team: args.team }
   const model = args.model === undefined ? undefined : field(args.model)
   const provider = args.provider === undefined ? model && await modelProvider(memory.ctx, model, bot.model?.provider)
     : field(args.provider)
@@ -87,9 +93,11 @@ export function crewTools(memory: ProjectMemory, store: CrewStore, turn: Turn) {
   const { bot, room, request, direct, signal, validate, access, projects, automations } = turn
   const tools: Record<string, Tool> = {}
   let taskId: string | undefined
+  let reviewed: Parameters<typeof projects.reviewProject>[2] | undefined
   let currentModel: ReturnType<typeof executionModel> | undefined
   let continueRef: ((id: string) => string | undefined) | undefined
   const activeTasks: ActiveTask[] = []
+  const taskRefs = new Map<number, string>()
   let bound = false
   const origins = new Set<string>()
   const allowed = access.origins()
@@ -227,11 +235,12 @@ export function crewTools(memory: ProjectMemory, store: CrewStore, turn: Turn) {
       // References are local to this turn. A second list/results lookup must
       // never redirect a previously offered ref to another task or checkout.
       function expose(task: NonNullable<ReturnType<typeof projects.reference>>, query?: string): ActiveTask[] {
-        const { taskId, requestId, origins: sources, goal, phase, projects: items } = task
+        const { taskId, requestId, origins: sources, goal, phase, question, projects: items } = task
         if (sources.some(path => !allowed.includes(path))) return []
         for (const path of sources) origins.add(path)
         const ref = [...assignments].find(([, entry]) => entry.taskId === taskId)?.[0] ?? 't' + (assignments.size + 1)
         assignments.set(ref, { taskId, requestId })
+        taskRefs.set(requestId, ref)
         const preview = items.slice(0, 4)
         if (query && items.length > preview.length) {
           const match = items.find(p => p.title?.toLowerCase().includes(query))
@@ -240,7 +249,9 @@ export function crewTools(memory: ProjectMemory, store: CrewStore, turn: Turn) {
         const projects = preview.map(item => ({ ...item, workspaceTitle: bounded(item.workspaceTitle, 32),
           ...(item.title && { title: bounded(item.title, 48) }) }))
         const moreProjects = items.length - projects.length
-        return [{ ref, goal, phase, projects, ...(moreProjects && { moreProjects }), ...(selected === taskId && { selected: true }) }]
+        return [{ ref, goal, phase, ...(question && { question }), ...(task.reviewReason && { reviewReason: task.reviewReason }),
+          projects, ...(moreProjects && { moreProjects }),
+          ...(selected === taskId && { selected: true }) }]
       }
       function assignment(ref: unknown) {
         const key = ref === undefined && selected ? activeTasks[0]?.ref : field(ref)
@@ -265,26 +276,36 @@ export function crewTools(memory: ProjectMemory, store: CrewStore, turn: Turn) {
         } else {
           continueRef = resume
           const recent = projects.activeAssignments(store, bot, request.id)
-          activeTasks.push(...recent.slice(0, 10).flatMap(task => expose(task)))
+          // Keep open questions in context even when newer work is running.
+          recent.sort((a, b) => Number(b.phase === 'awaiting_user') - Number(a.phase === 'awaiting_user'))
+          for (const task of recent.slice(0, 10)) {
+            const [item] = expose(task)
+            if (!item) continue
+            if (task.phase === 'awaiting_user') item.continueRef = resume(task.taskId)
+            activeTasks.push(item)
+          }
         }
       }
       // No workspace names, paths or IDs in unrelated chat turns. Only an
       // unambiguous private handoff can omit the lookup. Recheck it at use.
       const sole = direct && privateChat && initial.length === 1 && !projects.sourceBusy(initial[0].path)
         ? initial[0] : undefined
-      if (direct && bot.model && memory.ctx.get('llm')?.resolveModelInfo)
-        currentModel = executionModel(memory.ctx, bot.model, signal)
+      const policy = direct ? dispatchPolicy(memory.state, bot.id) : null
+      const suggested = !policy ? bot.model : policy.models.length === 1 ? policy.models[0] : undefined
+      if (direct && suggested && memory.ctx.get('llm')?.resolveModelInfo)
+        currentModel = executionModel(memory.ctx, suggested, signal)
       const canListTasks = privateChat && !selected
       const scopes = ['workspaces', ...(canListTasks ? ['tasks'] : []), ...(direct ? ['models'] : [])]
       const lookup = (sole ? 'For work in this Bot’s only workspace, delegate directly without workspace. List to verify a named target. ' :
         direct ? 'Delegate with the authorized workspace ID. ' : '') +
-        (direct ? 'Use executionModel when suitable. List scope=models for alternatives or team/worktree availability. ' : '') +
+        (direct ? (policy ? 'List scope=models for available models or team/worktree availability. ' :
+          'Use executionModel when suitable. List scope=models for alternatives or team/worktree availability. ') : '') +
         'List authorized workspaces' + (canListTasks ? ' or tasks in this chat' : '') +
         ' as needed. Filter with scope and query. To page, repeat with offset set to nextOffset.'
       const guide = lookup + (direct && privateChat ? privateTasks : '') +
         (selected ? ' The reference identifies the subject. Results default to that selection. ' +
           'Reuse it for follow-ups. Delegate separately only when the owner requests distinct work.' : '') +
-        (direct ? delegation : '') +
+        (direct ? delegation + dispatchGuide(policy) : '') +
         (direct ? ' Work runs in the background and reports here. Include one short reply on the last successful action, ' +
           'without repeating earlier updates or UI details. Do not poll.' : '')
       let catalog: ReturnType<typeof listModels> | undefined
@@ -310,9 +331,9 @@ export function crewTools(memory: ProjectMemory, store: CrewStore, turn: Turn) {
           const start = offset * 24
           const end = start + 24
           if (scope === 'models') {
-            const provider = bot.model?.provider
+            const provider = policy ? undefined : bot.model?.provider
             const choices = await (catalog ??= listModels(memory.ctx, provider))
-            const models = choices.filter(m => match(m.provider) || match(m.model) || match(m.name ?? ''))
+            const models = choices.filter(m => allowedModel(policy, m) && (match(m.provider) || match(m.model) || match(m.name ?? '')))
             return { ...await executionCapabilities(memory.ctx, signal, provider, models.slice(start, end)),
               worktreeAvailable: !!memory.ctx.get('worktrees')?.create, ...(models.length > end && { nextOffset: offset + 1 }) }
           }
@@ -339,7 +360,9 @@ export function crewTools(memory: ProjectMemory, store: CrewStore, turn: Turn) {
         if (args.action === 'review' && direct && privateChat && request.id) {
           const entry = receipts.get(field(args.ref))
           check(entry && !taskId && !bound && (!selected || selected === entry.row.taskId), 'task_unavailable')
-          return projects.reviewProject(store, bot, request.id, entry.row, signal, validate)
+          const review = await projects.reviewProject(store, bot, entry.row, signal, validate)
+          reviewed = entry.row
+          return review
         }
         if (args.action === 'supplement' && direct && privateChat && request.id) {
           const target = assignment(args.ref)
@@ -348,6 +371,7 @@ export function crewTools(memory: ProjectMemory, store: CrewStore, turn: Turn) {
           projects.supplement(store, bot, target.taskId, target.requestId, request.id)
           bound = true
           turn.onMutation?.()
+          turn.onSupplement?.(target.taskId)
           return { supplemented: true, ...(reply && { [chatReply]: reply }) }
         }
         if (args.action === 'continue' && direct && privateChat && request.id) {
@@ -431,7 +455,8 @@ export function crewTools(memory: ProjectMemory, store: CrewStore, turn: Turn) {
         })
     }
   }
-  return { tools, allowed, origins, skills, activeTasks, currentModel, continueRef, linkReply(id: number) {
+  return { tools, allowed, origins, skills, activeTasks, taskRefs, currentModel, continueRef, linkReply(id: number) {
     if (taskId) memory.state.set('cobotCrewReply:' + taskId, id)
+    else if (reviewed && !bound) projects.linkReview(store, bot, reviewed, id)
   } }
 }

@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 
-// Run with DSH_COBOT_CREW_ONLY=1 npm run verify:web. Add DSH_COBOT_ROW_ACTIONS_ONLY=1
-// to stop after the sidebar actions, without depending on task dispatch.
-export async function verifyCrew(page, workspace, screenshot, finish, example, withPendingChange, projectSnapshot) {
+// Run with DSH_COBOT_CREW_ONLY=1 npm run verify:web. Add DSH_COBOT_HANDOFF_ONLY=1
+// or DSH_COBOT_ROW_ACTIONS_ONLY=1 to stop after handoff or sidebar actions.
+export async function verifyCrew(page, workspace, screenshot, finish, example, withPendingChange, projectSnapshot, openExample) {
   const crew = page.locator('.mb-crew')
   async function revealCall(row) {
     await row.waitFor({ state: 'attached' })
@@ -126,6 +126,71 @@ export async function verifyCrew(page, workspace, screenshot, finish, example, w
     await button('send').click()
   }
   const original = page.locator('[data-chat-turn]').getByText('UI fixture completed.', { exact: true }).first()
+  // The host owns both the ellipsis menu and the confirmation toast. Creating
+  // a pending task must leave the current conversation in place.
+  async function checkHandoff() {
+    await button('start').click()
+    await choice('newbot').click()
+    await dialog.locator('[name=name]').fill('Reviewer')
+    await grant.check()
+    await submit()
+    await overview.waitFor()
+    await openExample(page)
+    const more = page.getByRole('button', { name: zh ? '更多操作' : 'More actions', exact: true })
+      .and(page.locator('header [data-context-menu-trigger]'))
+    await more.click()
+    const entry = page.getByRole('menuitem', { name: zh ? '任务交接' : 'Hand off task', exact: true })
+    await entry.waitFor()
+    await screenshot(page, 'handoff-menu')
+    await entry.click()
+    const view = page.getByRole('alert').getByRole('button', { name: zh ? '查看任务' : 'View task', exact: true })
+    await view.waitFor()
+    assert.ok(await original.isVisible())
+    await view.click()
+    const task = page.locator('.mb-center-detail[data-group=attention] article')
+    await task.getByRole('heading', { name: 'Continue checking the release' }).waitFor()
+    assert.match(await task.locator('.mb-center-summary').innerText(), /Tried: checked the documentation\./)
+    await screenshot(page, 'handoff-task')
+    await task.locator('[data-memory=task-assign-cobot]').click()
+    const assign = page.locator('dialog.mb-center-compose[open]')
+    const target = assign.locator('[data-memory=task-workspace]')
+    await target.locator('option:enabled').filter({ hasText: 'dsh-memory' }).waitFor({ state: 'attached' })
+    assert.equal(await target.inputValue(), workspace)
+    await target.selectOption({ label: 'dsh-memory' })
+    const selected = await target.inputValue()
+    assert.ok(selected && selected !== workspace)
+    assert.ok(await assign.locator('[data-memory=task-submit]').isEnabled())
+    await screenshot(page, 'handoff-workspace')
+    await target.selectOption('')
+    assert.equal(await target.inputValue(), '')
+    await assign.locator('[data-memory=task-dismiss]').click()
+    await task.locator('[data-memory=task-origin]').click()
+    await original.waitFor()
+    // Reuse the same snapshot and send it to a different real DSH checkout.
+    await more.click()
+    await entry.click()
+    await view.click()
+    await task.locator('[data-memory=task-assign-cobot]').click()
+    await target.selectOption({ label: 'dsh-memory' })
+    await assign.locator('[data-memory=task-submit]').click()
+    await page.locator('.mb-log').getByText('Verified in the selected workspace.', { exact: true }).first().waitFor({ timeout: 30000 })
+    await screenshot(page, 'handoff-result')
+    // A new handoff after delivery can be handed to a different Bot.
+    await openExample(page)
+    await more.click()
+    await entry.click()
+    await view.click()
+    await task.locator('[data-memory=task-assign-cobot]').click()
+    await assign.locator('[data-memory=task-assignee]').selectOption({ label: 'Reviewer' })
+    assert.equal(await target.inputValue(), workspace)
+    assert.equal(await target.locator('option').count(), 2)
+    await screenshot(page, 'handoff-bot')
+    await assign.locator('[data-memory=task-submit]').click()
+    await assign.waitFor({ state: 'hidden' })
+    await page.locator('[data-memory=crew-launch][aria-label=Reviewer]:visible').click()
+    await crew.getByText('The handoff checks passed.', { exact: true }).first().waitFor({ timeout: 30000 })
+  }
+  if (process.env.DSH_COBOT_HANDOFF_ONLY) return checkHandoff()
   await button('start').press('Enter')
   await choice('newbot').waitFor()
   await choice('newbot').and(page.locator(':focus')).waitFor()
@@ -299,17 +364,224 @@ export async function verifyCrew(page, workspace, screenshot, finish, example, w
   assert.equal(await button('model').locator('.mb-effort-value').count(), 0)
   const reviewer = page.locator('[data-memory=crew-launch][aria-label=Reviewer]:visible')
   const main = page.locator('[data-memory=cobot-launch]:visible')
+  const mainChat = page.locator('.mb-chat-main')
+  const mainOverview = page.locator('.mb-chat .mb-crew-overview:visible')
+  async function openMainOverview() {
+    const toggle = mainChat.locator('[data-memory=chat-info]')
+    if (await toggle.getAttribute('aria-expanded') !== 'true') await toggle.click()
+    await mainOverview.waitFor()
+  }
+  async function checkDispatchPolicies() {
+    const panel = page.locator('aside.mb-crew-overview:visible [data-memory=dispatch-panel]:visible')
+    const field = name => panel.locator('[data-memory=dispatch-' + name + ']')
+    const pressed = name => field(name).and(page.locator('[aria-pressed=true]')).waitFor()
+    const model = id => field('model').and(page.locator('[data-provider=ui-offline][data-model=' + id + ']'))
+    const single = field('single')
+    const pool = field('pool')
+    const checkPool = async expanded => {
+      assert.equal(await pool.getAttribute('aria-expanded'), String(expanded))
+      assert.ok(await field('count').isVisible())
+      assert.equal(await field('model').first().isVisible(), expanded)
+      assert.equal(await field('upgrade').count(), 0)
+      assert.doesNotMatch(await panel.innerText(), /允许自动升级|换用更强的模型|automatic upgrades|stronger model/i)
+    }
+    const open = async (pane, owner) => {
+      const entry = pane.locator('.mb-overview-current [data-memory=dispatch-policy]')
+      const title = zh ? '调度模型设置' : 'Dispatch models'
+      assert.equal(await entry.getAttribute('aria-label'), title)
+      await entry.click()
+      await pane.locator(':scope > [data-memory=dispatch-panel]').waitFor()
+      assert.equal(await panel.getAttribute('data-owner'), owner)
+      await panel.getByRole('heading', { name: title }).waitFor()
+      assert.equal(await pane.locator(':scope > .mb-overview-body').isVisible(), false)
+    }
+    const close = async action => {
+      await field(action).click()
+      await panel.waitFor({ state: 'hidden' })
+    }
+    const selectedCount = async count => {
+      assert.equal(await panel.locator('[data-memory=dispatch-model]:checked').count(), count)
+      assert.equal(await field('count').innerText(), zh ? '已选 ' + count + ' 个' : count + ' selected')
+    }
+    const defaults = async (count = 2) => {
+      await pressed('auto')
+      await pressed('balanced')
+      await panel.getByText(zh ? '调度偏好' : 'Dispatch preference', { exact: true }).waitFor()
+      await checkPool(false)
+      assert.ok((await pool.innerText()).includes(zh ? '可用模型' : 'Available models'))
+      assert.ok((await field('balanced').boundingBox()).y < (await pool.boundingBox()).y,
+        'Dispatch preference precedes the model list')
+      assert.deepEqual(await Promise.all(['economy', 'balanced', 'quality'].map(key => field(key).innerText())),
+        zh ? ['节省', '智能', '质量'] : ['Economy', 'Smart', 'Quality'])
+      assert.equal(await field('model').count(), count)
+      await selectedCount(count)
+      assert.equal(await single.isVisible(), false)
+    }
+    const checkHelp = async (key, selected, hint) => {
+      const help = field('help-' + key)
+      assert.ok((await help.boundingBox()).x > (await field(key).boundingBox()).x)
+      if (key === 'economy') await help.click()
+      else await help.hover()
+      const tip = page.locator('[role=tooltip][id="' + await help.getAttribute('aria-describedby') + '"]')
+      await tip.waitFor()
+      if (zh) assert.ok((await tip.innerText()).includes(hint))
+      await pressed(selected)
+      if (key === 'balanced') await screenshot(mainOverview, 'dispatch-help')
+      await help.press('Escape')
+      await tip.waitFor({ state: 'hidden' })
+      await pressed(selected)
+    }
+    const checkLayout = async editor => {
+      assert.ok(await editor.isEditable())
+      await editor.click({ trial: true })
+      const side = await panel.boundingBox()
+      const input = await editor.boundingBox()
+      assert.ok(input.x + input.width <= side.x + 1, 'Dispatch settings leave the conversation usable')
+      assert.ok(await panel.evaluate(node => node.scrollWidth <= node.clientWidth + 1 &&
+        node.offsetWidth <= node.parentElement.clientWidth + 1 && node.offsetHeight <= node.parentElement.clientHeight + 1),
+      'Dispatch settings fit inside the overview sidebar')
+      assert.equal(await panel.locator('[data-effort], [data-memory*=effort], .mb-effort-list').count(), 0)
+      assert.doesNotMatch(await panel.innerText(), /推理强度|Reasoning effort/i)
+    }
+    // This extra preview replaces only the local model list. Never save its sample routes.
+    const checkCatalog = async () => {
+      const routes = (provider, ids) => ids.map(model => ({ provider, model, name: model }))
+      const value = [
+        ...routes('deepseek-account', ['DeepSeek-V4.1-Flash', 'DeepSeek-V4-Pro']),
+        ...routes('openai-codex', ['GPT-5.6 Luna', 'GPT-5.6 Sol', 'GPT-5.6 Terra', 'GPT-6 Astra', 'GPT-6 Luna',
+          'GPT-6 Sol', 'GPT-6.1 Sol', 'GPT-6.1 Terra', 'GPT-6.2 Astra', 'GPT-6.2 Sol', 'test-model-with-an-unusually-long-identifier']),
+      ]
+      const url = '**/api/cobot/models'
+      const catalog = route => route.fulfill({ json: { type: 'server-response',
+        rpcId: route.request().postDataJSON().rpcId, result: { ok: true, value } } })
+      const size = await page.addStyleTag({ content:
+        'aside.mb-crew-info.mb-crew-overview { width: 315px; height: 744px; box-sizing: border-box }' })
+      await page.route(url, catalog)
+      try {
+        await open(mainOverview, 'cobot')
+        await field('model').nth(value.length - 1).waitFor({ state: 'attached' })
+        await defaults(value.length)
+        await page.mouse.move(0, 0)
+        await screenshot(mainOverview, 'dispatch-catalog-default')
+        await pool.click()
+        await checkPool(true)
+        const rows = panel.locator('label.mb-dispatch-option')
+        await rows.last().waitFor()
+        assert.equal(await rows.count(), value.length)
+        assert.equal(await panel.locator('.mb-dispatch-provider').count(), 2)
+        assert.deepEqual(await mainOverview.evaluate(node => [node.offsetWidth, node.offsetHeight]), [315, 744])
+        for (const { provider, model } of value.slice(3))
+          await rows.locator('input[data-provider="' + provider + '"][data-model="' + model + '"]').uncheck()
+        await selectedCount(3)
+        await pressed('balanced')
+        assert.ok(await rows.evaluateAll(items => items.every(row => row.scrollWidth <= row.clientWidth + 1)),
+          'Long model IDs fit within each provider row')
+        await panel.evaluate(node => node.querySelectorAll('*').forEach(child => { if (child.scrollTop) child.scrollTop = 0 }))
+        await page.mouse.move(0, 0)
+        await screenshot(mainOverview, 'dispatch-catalog')
+        await checkHelp('balanced', 'balanced', '任务')
+        await close('cancel')
+      } finally {
+        await page.unroute(url, catalog)
+        await size.evaluate(node => node.remove())
+      }
+    }
+    const bot = await reviewer.getAttribute('data-room')
+    await open(overview, bot)
+    await defaults()
+    await field('fixed').click()
+    await pressed('fixed')
+    await single.waitFor()
+    for (const key of ['pool', 'model', 'economy', 'balanced', 'quality'])
+      assert.equal(await field(key).filter({ visible: true }).count(), 0, key + ' must be hidden in fixed mode')
+    const executor = single.locator('option[data-provider=ui-offline][data-model=executor]')
+    await single.selectOption(await executor.getAttribute('value'))
+    await checkLayout(textarea)
+    await screenshot(panel, 'dispatch-fixed')
+    await close('save')
+    await button('model').filter({ hasText: 'fixture' }).waitFor()
+    await main.click()
+    await openMainOverview()
+    await open(mainOverview, 'cobot')
+    await defaults()
+    await pool.click()
+    await checkPool(true)
+    await model('fixture').uncheck()
+    await model('executor').uncheck()
+    assert.equal(await field('count').innerText(), zh ? '请至少选择一个' : 'Select at least one')
+    assert.ok(await field('save').isDisabled())
+    await model('executor').check()
+    await pool.click()
+    await checkPool(false)
+    await selectedCount(1)
+    await pool.press('Enter')
+    await checkPool(true)
+    assert.ok(await model('executor').isChecked())
+    assert.equal(await model('fixture').isChecked(), false)
+    await checkHelp('economy', 'balanced', '费用')
+    await field('economy').click()
+    await checkHelp('quality', 'economy', '质量')
+    await checkLayout(mainChat.locator('.mb-composer textarea'))
+    await screenshot(panel, 'dispatch-auto')
+    if (viewport) {
+      await page.setViewportSize({ ...viewport, height: 420 })
+      await field('save').click({ trial: true })
+      assert.ok(await panel.evaluate(node => node.scrollHeight <= node.clientHeight + 1),
+        'On short screens the form scrolls and the save action stays in view')
+      await page.setViewportSize(viewport)
+    }
+    await close('save')
+
+    // Reopen each owner's policy after leaving the chat. Resetting the Bot
+    // must not affect the assistant or the separate conversation model.
+    await reviewer.click()
+    await open(overview, bot)
+    await pressed('fixed')
+    await executor.and(page.locator(':checked')).waitFor({ state: 'attached' })
+    await field('auto').click()
+    await checkPool(false)
+    await pool.click()
+    await model('fixture').waitFor()
+    assert.equal(await single.isVisible(), false)
+    await field('back').press('Escape')
+    await overview.locator('[data-memory=dispatch-policy]:focus').waitFor()
+    await open(overview, bot)
+    await pressed('fixed')
+    await close('reset')
+    await open(overview, bot)
+    await defaults()
+    await close('cancel')
+    await main.click()
+    await openMainOverview()
+    await open(mainOverview, 'cobot')
+    await pressed('auto')
+    await pressed('economy')
+    await checkPool(false)
+    await selectedCount(1)
+    assert.equal(await model('fixture').isChecked(), false)
+    assert.ok(await model('executor').isChecked())
+    await close('reset')
+    await open(mainOverview, 'cobot')
+    await defaults()
+    await close('back')
+    if (viewport) await checkCatalog()
+    await reviewer.click()
+    await overview.waitFor()
+  }
+  await checkDispatchPolicies()
   async function changeMainGrant(allow) {
     await main.click()
-    await page.locator('.mb-chat [data-memory=chat-connectors]').click()
-    const panel = page.locator('dialog.mb-connector-panel[open][data-owner=cobot]')
+    await openMainOverview()
+    const toggle = mainOverview.locator('[data-memory=crew-workspaces]')
+    await toggle.click()
+    const panel = mainOverview.locator('.mb-crew-capability[data-id=workspaces]')
     const target = panel.locator('label[data-workspace="' + workspace + '"] [data-memory=workspace-grant]')
     assert.equal(await target.isChecked(), !allow)
     assert.equal(await panel.locator('[data-memory=workspace-grant]:not(:checked)').count(), allow ? 1 : 0,
       'Reviewer edits must leave the main assistant’s other grants intact')
     await target.click()
     await target.and(page.locator(allow ? ':enabled:checked' : ':enabled:not(:checked)')).waitFor()
-    await panel.locator('[data-memory=connector-close]').click()
+    await toggle.click()
     await reviewer.click()
     await overview.waitFor()
   }
@@ -1169,13 +1441,8 @@ export async function verifyCrew(page, workspace, screenshot, finish, example, w
   assert.equal(await treeFolders.filter({ hasText: 'dsh-memory' }).locator('small').innerText(), zh ? '1 个会话' : '1 session')
   await treeFolders.filter({ hasText: 'dsh-memory' }).click()
   await treeRows.filter({ hasText: example.titles.archive }).waitFor()
-  const waitForIntegration = async (pending = false) => {
-    await sources.filter({ hasText: zh ? '未合入' : 'Not merged into' }).waitFor()
-    const report = pending ? (zh ? '需重新核验' : 'Recheck needed') : (zh ? '测试通过' : 'Tests passed')
-    await integration.getByText(report, { exact: true }).waitFor()
-    await page.mouse.move(0, 0)
-  }
-  await waitForIntegration()
+  await integration.locator('[data-status=complete]').waitFor()
+  await page.mouse.move(0, 0)
   assert.ok(await overview.evaluate(node => node.scrollWidth <= node.clientWidth + 1))
   await screenshot(page, 'crew-overview-parallel')
   await treeRows.getByText(example.titles.links, { exact: true }).click()
@@ -1186,34 +1453,46 @@ export async function verifyCrew(page, workspace, screenshot, finish, example, w
   await sources.click()
   await integration.and(page.locator('[aria-expanded=true]')).waitFor()
   await base.getByText(zh ? '目标分支' : 'Target branch', { exact: true }).waitFor()
-  await base.getByText(zh ? '尚未合入' : 'Not merged', { exact: true }).waitFor()
+  assert.equal(await overviewTree.locator('.mb-tree-stats, .mb-tree-dirty, [data-memory=tree-review], [data-memory=tree-refresh]').count(), 0)
+  assert.doesNotMatch(await overviewTree.innerText(), /未合入|Not merged|已提交|Committed/)
   await screenshot(overview, 'crew-tree-integration-expanded')
-  await overviewTree.locator('[data-memory=tree-review]').click()
+  const integrationId = await integration.getAttribute('data-session-id')
+  const linksId = await treeRows.filter({ has: page.locator('.mb-project-title').filter({ hasText: example.titles.links }) })
+    .getAttribute('data-session-id')
+  assert.ok(integrationId && linksId && integrationId !== linksId)
+  await button('overview-detail').click()
+  const results = privateDetails.locator('.mb-center-reviews')
+  const combinedResult = results.locator('.mb-center-result[data-session-id="' + integrationId + '"]')
+  const linksResult = results.locator('.mb-center-result[data-session-id="' + linksId + '"]')
+  const checkIntegration = async pending => {
+    const verdict = pending ? /需重新核验|Needs verification/ : /测试通过|reported passing tests/
+    await combinedResult.filter({ hasText: verdict }).waitFor()
+  }
+  await checkIntegration(false)
+  await combinedResult.locator('[data-memory=tree-review]').click()
   await page.locator('.mb-tree-review [data-memory=tree-merge]').waitFor()
   await page.keyboard.press('Escape')
   await page.locator('.mb-tree-review').waitFor({ state: 'hidden' })
-  assert.ok(await overview.isVisible())
-  const refreshLinks = async pending => {
-    const links = treeRows.getByText(example.titles.links, { exact: true })
-    await links.click()
-    await overviewTree.locator('[data-memory=tree-refresh]').click()
-    await links.click()
-    await waitForIntegration(pending)
-  }
+  assert.ok(await privateDetails.isVisible())
   await withPendingChange(async () => {
-    await refreshLinks(true)
-    await overview.locator('.mb-overview-attention').filter({ hasText: example.titles.links }).waitFor()
-    await screenshot(overview, 'crew-overview-attention')
-    await button('overview-review').click()
+    await results.locator('[data-memory=tree-refresh]').click()
+    await checkIntegration(true)
+    await linksResult.filter({ hasText: /未提交|Uncommitted changes/ }).waitFor()
+    await screenshot(privateDetails, 'crew-results-attention')
+    await linksResult.locator('[data-memory=tree-review]').click()
     const review = page.locator('.mb-tree-review[open]')
     await review.filter({ hasText: zh ? '未提交' : 'uncommitted' }).waitFor()
     assert.equal(await review.locator('[data-memory=tree-merge]').count(), 0)
     await page.keyboard.press('Escape')
     await review.waitFor({ state: 'hidden' })
-    assert.ok(await overview.isVisible())
+    assert.ok(await privateDetails.isVisible())
   })
-  await refreshLinks(false)
-  await treeRows.filter({ hasText: example.titles.links }).getByText(zh ? '已提交' : 'Committed', { exact: true }).waitFor()
+  await results.locator('[data-memory=tree-refresh]').click()
+  await checkIntegration(false)
+  await closeBoard(reviewerId)
+  await button('info').and(page.locator('[aria-expanded=false]')).click()
+  await overview.waitFor()
+  await integration.locator('[data-status=complete]').waitFor()
   assert.equal(await overview.locator('.mb-overview-attention').count(), 0)
   const snapshot = projectSnapshot()
   const ids = await treeRows.evaluateAll(nodes => nodes.map(n => n.dataset.sessionId).sort())
@@ -1248,6 +1527,12 @@ export async function verifyCrew(page, workspace, screenshot, finish, example, w
   const result = crew.locator('.mb-crew-row[data-who=assistant]').filter({ hasText: example.summary })
   const completed = result.locator('.mb-crew-task')
   await completed.locator('small').filter({ hasText: '4/4' }).waitFor({ timeout: 40000 })
+  const reviewLink = result.locator('[data-memory=crew-review][data-session-id="' + integrationId + '"]')
+  await reviewLink.waitFor()
+  assert.equal(await page.locator('.mb-tree-review[open]').count(), 0)
+  await reviewLink.click()
+  await page.locator('.mb-tree-review [data-memory=tree-merge]').waitFor()
+  await page.locator('.mb-tree-review [data-memory=tree-keep]').click()
   await result.locator('[data-memory=crew-reference]').click()
   await reference.waitFor()
   assert.equal(await reference.getAttribute('data-task-id'), parallelId)
@@ -1308,7 +1593,8 @@ export async function verifyCrew(page, workspace, screenshot, finish, example, w
   const combined = workspaceRows('bblog').locator('.mb-project').filter({ has: page.locator('[data-kind=integratedTree]') })
   await combined.locator('[data-memory=tree-toggle]').click()
   await combined.locator('[data-memory=tree-report]').waitFor()
-  await combined.locator('[data-memory=tree-review]').click()
+  assert.equal(await combined.locator('[data-memory=tree-review]').count(), 0)
+  await combinedResult.locator('[data-memory=tree-review]').click()
   await page.locator('.mb-tree-review [data-memory=tree-merge]').waitFor()
   await screenshot(page, 'crew-review-existing')
   await page.locator('.mb-tree-review [data-memory=tree-keep]').click()
@@ -1357,12 +1643,12 @@ export async function verifyCrew(page, workspace, screenshot, finish, example, w
   assert.ok(!(await groupTasks.innerText()).includes(parallel))
   await closeBoard(releaseId)
   await main.click()
-  await page.locator('.mb-chat header [data-memory=chat-activity]').click()
+  await mainChat.locator('header [data-memory=chat-activity]').click()
   await board('cobot').waitFor()
   assert.doesNotMatch(await board('cobot').innerText(), /Check the feedback forms|Review private documents/)
   await closeBoard('cobot')
-  const composer = page.locator('.mb-chat .mb-composer textarea')
-  const primary = page.locator('.mb-chat .mb-composer')
+  const primary = mainChat.locator('.mb-composer')
+  const composer = primary.locator('textarea')
   await checkBar(primary)
   await primary.locator('[data-memory=chat-add]').click()
   await primary.locator('[data-memory=chat-files]').waitFor()
@@ -1373,7 +1659,7 @@ export async function verifyCrew(page, workspace, screenshot, finish, example, w
   await page.keyboard.press('Escape')
   await composer.fill('Ask Reviewer to check the plan')
   await composer.press('Enter')
-  await page.locator('.mb-chat').getByText('Reviewer recommends integration testing.').waitFor()
+  await mainChat.getByText('Reviewer recommends integration testing.').waitFor()
   await composer.fill('Create the writing team')
   await composer.press('Enter')
   await button('launch').filter({ hasText: 'Writing' }).click()
@@ -1459,7 +1745,7 @@ export async function verifyCrew(page, workspace, screenshot, finish, example, w
   await main.click()
   await composer.fill('List tagged chats ' + sharedTag)
   await composer.press('Enter')
-  await page.locator('.mb-chat').getByText('Tagged chats found: Reviewer, Release.').waitFor()
+  await mainChat.getByText('Tagged chats found: Reviewer, Release.').waitFor()
   if (viewport) {
     const sidebar = page.locator('.mb-launch[data-wide=true]:visible')
     const list = sidebar.locator('.mb-launch-rooms')
@@ -1663,21 +1949,24 @@ export async function verifyCrew(page, workspace, screenshot, finish, example, w
 
   assert.equal(await page.locator('.mb-hub [data-memory=automations]').count(), 0)
   const panel = page.locator('dialog.mb-auto-panel[open]')
-  const automationToggle = overview.locator('[data-memory=crew-automations]')
-  const connectorToggle = overview.locator('[data-memory=crew-connectors]')
-  const inlineAuto = overview.locator('.mb-auto-inline:visible')
+  const sidebar = overview.or(mainOverview)
+  const automationToggle = sidebar.locator('[data-memory=crew-automations]')
+  const connectorToggle = sidebar.locator('[data-memory=crew-connectors]')
+  const inlineAuto = sidebar.locator('.mb-auto-inline:visible')
   const auto = panel.locator('.mb-automations').or(inlineAuto)
   const form = auto.locator('[data-memory=auto-form]')
   const rows = auto.locator('[data-memory=auto-row]')
   const heartbeat = auto.locator('[data-memory=auto-row][data-type=heartbeat]')
   const openControl = async (owner, action) => {
-    if (owner === 'cobot') return page.locator('.mb-chat header [data-memory=chat-' + action + ']:visible').click()
-    const entry = profile.locator('button[data-memory=crew-' + action + ']')
+    const isMain = owner === 'cobot'
+    if (isMain) await openMainOverview()
+    const entry = (isMain ? mainOverview : profile).locator('button[data-memory=crew-' + action + ']')
     await entry.waitFor()
-    assert.equal(await crew.locator('.mb-crew-main header [data-memory=crew-' + action + ']').count(), 0)
+    const chat = isMain ? mainChat : crew.locator('.mb-crew-main')
+    assert.equal(await chat.locator('header [data-memory$="-' + action + '"]').count(), 0)
     assert.ok((await entry.innerText()).trim(), 'Room controls need visible labels')
     if (await entry.getAttribute('aria-expanded') !== 'true') await entry.click()
-    if (owner === reviewerId) {
+    if (owner === reviewerId || isMain) {
       assert.equal(await entry.getAttribute('aria-expanded'), 'true')
       assert.equal(await page.locator('dialog:is(.mb-auto-panel,.mb-connector-panel)[open]').count(), 0)
     }
@@ -1690,14 +1979,13 @@ export async function verifyCrew(page, workspace, screenshot, finish, example, w
     assert.ok(await rows.evaluateAll((items, id) => items.every(item => item.dataset.owner === id), owner),
       'The panel must only show automations for the current chat')
   }
-  const closePanel = async (escape = false) => {
+  const closePanel = async () => {
     if (await inlineAuto.isVisible()) {
       await automationToggle.click()
       await inlineAuto.waitFor({ state: 'hidden' })
       return
     }
-    if (escape) await page.keyboard.press('Escape')
-    else await panel.locator('[data-memory=auto-close]').click()
+    await panel.locator('[data-memory=auto-close]').click()
     await panel.waitFor({ state: 'hidden' })
   }
   const create = async () => {
@@ -1714,13 +2002,13 @@ export async function verifyCrew(page, workspace, screenshot, finish, example, w
   await reviewer.click()
   const roomDraft = zh ? '稍后一起看看这次改动。' : 'Review this together later.'
   await roomInput.fill(roomDraft)
-  const inlinePermissions = overview.locator('.mb-crew-capability[data-id=connectors] .mb-capability-body:visible')
+  const inlinePermissions = sidebar.locator('.mb-crew-capability[data-id=connectors] .mb-capability-body:visible')
   const permissions = page.locator('dialog.mb-connector-panel[open]').or(inlinePermissions)
   const github = permissions.locator('[data-memory=room-connector][data-app=github]')
   const access = async owner => {
     await openControl(owner, 'connectors')
     await github.waitFor()
-    if (owner === reviewerId) assert.ok(await inlinePermissions.isVisible())
+    if (owner === reviewerId || owner === 'cobot') assert.ok(await inlinePermissions.isVisible())
     else assert.equal(await permissions.getAttribute('data-owner'), owner)
   }
   const closeAccess = async () => {
@@ -1975,13 +2263,16 @@ export async function verifyCrew(page, workspace, screenshot, finish, example, w
   await screenshot(page, 'automations')
   if (viewport) {
     await page.setViewportSize({ width: 470, height: 740 })
+    await mainOverview.waitFor({ state: 'hidden' })
+    await openPanel('cobot')
+    await composer.waitFor({ state: 'hidden' })
     const fits = async () => {
-      assert.ok(await panel.evaluate(node => {
+      assert.ok(await mainOverview.evaluate(node => {
         const rect = node.getBoundingClientRect()
         return rect.left >= 0 && rect.right <= innerWidth && rect.top >= 0 && rect.bottom <= innerHeight
       }))
       assert.ok(await auto.evaluate(node => node.scrollWidth <= node.clientWidth + 1))
-      assert.ok(await auto.locator('.mb-auto-scroll').evaluate(node => node.scrollWidth <= node.clientWidth + 1))
+      assert.ok(await mainOverview.locator('.mb-overview-body').evaluate(node => node.scrollWidth <= node.clientWidth + 1))
     }
     await fits()
     await screenshot(page, 'automations-narrow')
@@ -1991,7 +2282,8 @@ export async function verifyCrew(page, workspace, screenshot, finish, example, w
     await form.locator('[data-memory=auto-cancel]').click()
     await briefing.waitFor()
     await page.setViewportSize(viewport)
+    await composer.waitFor()
   }
-  await closePanel(true)
+  await closePanel()
   assert.equal(await composer.inputValue(), draft)
 }

@@ -265,7 +265,7 @@ export function uiDispatcher(host: Host, memory: ProjectMemory, cobot: CoBot, us
       result = await memory.mobile.manage(input)
     } else if (method === 'pet') {
       if (['darwin', 'win32', 'linux'].includes(process.platform) && host.get('desktopFrameReceiver') !== undefined)
-        pet ??= desktopPet(memory.state, cobot.status, avatar, () => allowed('global') && !readOnly(),
+        pet ??= desktopPet(memory.state, cobot.petStatus, avatar, () => allowed('global') && !readOnly(),
           undefined, new PetAssistant(cobot), () => memory.settings().cobotEnabled, cobot.petPreview)
       result = pet ? await pet.call(input, signal) : { available: false }
     } else if (method === 'avatars') {
@@ -275,8 +275,8 @@ export function uiDispatcher(host: Host, memory: ProjectMemory, cobot: CoBot, us
       if (!(input.op === 'skillSuggestion' && input.action === 'review') &&
         !(input.op === 'automations' && (input.action === 'list' || input.action === 'history')) &&
         !(input.op === 'crew' && typeof input.action === 'string' &&
-          ['list', 'chat', 'memories', 'memory', 'connectors', 'skills', 'images', 'toolDetail'].includes(input.action)) &&
-        (typeof input.op !== 'string' || !['status', 'view', 'taskHistory', 'assignments', 'assignment'].includes(input.op)))
+          ['list', 'chat', 'memories', 'memory', 'connectors', 'skills', 'images', 'toolDetail', 'dispatchPolicy'].includes(input.action)) &&
+        (typeof input.op !== 'string' || !['status', 'view', 'taskOverview', 'taskHistory', 'assignments', 'assignment'].includes(input.op)))
         check(!readOnly(), 'read_only')
       const view = await cobot.call(input, signal)
       // The client retains the last full view's name and model across text patches.

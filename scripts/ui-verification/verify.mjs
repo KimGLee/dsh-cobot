@@ -400,18 +400,38 @@ async function narrow(selector, name, minWidth = 360) {
   await screenshot(page.locator(selector), name)
 }
 
+async function chatOverview(chat) {
+  const toggle = chat.locator('.mb-chat-main [data-memory=chat-info]')
+  const overview = chat.locator('.mb-crew-overview:visible')
+  if (await toggle.getAttribute('aria-expanded') !== 'true') await toggle.click()
+  await overview.waitFor()
+  return overview
+}
+async function chatSettings(chat) {
+  const overview = await chatOverview(chat)
+  await overview.locator('[data-memory=chat-settings]').click()
+}
 async function verifyChatLayout(chat) {
-  const metrics = await chat.evaluate(node => {
+  const wide = await chat.evaluate(node => node.clientWidth >= 744)
+  await chat.locator('.mb-crew-overview').waitFor({ state: wide ? 'visible' : 'hidden' })
+  const main = chat.locator('.mb-chat-main')
+  assert.equal(await main.locator('[data-memory=chat-info]').getAttribute('aria-expanded'), String(wide))
+  assert.deepEqual(await main.locator('.mb-chat-actions button').evaluateAll(nodes => nodes.map(n => n.dataset.memory)),
+    ['chat-activity', 'chat-info'])
+  const metrics = await main.evaluate(node => {
     const header = node.querySelector('header')
     const { left, width } = header.getBoundingClientRect()
     const portrait = header.querySelector('.mb-avatar').getBoundingClientRect()
+    const rooms = header.querySelector('[data-memory=chat-rooms]').getBoundingClientRect()
+    const title = header.querySelector('h2').getBoundingClientRect()
     const actions = header.querySelector('.mb-chat-actions button').getBoundingClientRect()
     const field = node.querySelector('.mb-composer textarea').getBoundingClientRect()
     const toolbar = node.querySelector('.mb-compose-bar').getBoundingClientRect()
     return { delta: portrait.left + portrait.width / 2 - left - width / 2, gap: actions.left - portrait.right,
+      ordered: rooms.right <= title.left + 1 && title.right <= portrait.left + 1,
       rows: toolbar.top - field.bottom }
   })
-  assert.ok(Math.abs(metrics.delta) <= 1 && metrics.gap >= 0 && metrics.rows >= 0, JSON.stringify(metrics))
+  assert.ok(metrics.ordered && Math.abs(metrics.delta) <= 1 && metrics.gap >= 0 && metrics.rows >= 0, JSON.stringify(metrics))
 }
 
 // Reproduce the available CoBot content width, regardless of DSH's sidebar
@@ -438,10 +458,10 @@ async function verifyTaskSplit(chat) {
   await chat.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
   // The panel slides in on first mount unless reduced motion is enabled.
   await chat.locator('.mb-activity-layer').evaluate(el =>
-    Promise.allSettled([...el.getAnimations(), ...el.querySelector('.mb-activity').getAnimations()].map(a => a.finished)))
+    Promise.allSettled([...el.getAnimations(), ...el.querySelector('.mb-activity-layer .mb-activity').getAnimations()].map(a => a.finished)))
   const layout = await chat.evaluate(node => {
     const main = node.querySelector('.mb-chat-main')
-    const activity = node.querySelector('.mb-activity')
+    const activity = node.querySelector('.mb-activity-layer .mb-activity')
     const editor = main.querySelector('.mb-composer textarea').getBoundingClientRect()
     const shell = node.getBoundingClientRect()
     const left = main.getBoundingClientRect()
@@ -470,7 +490,9 @@ async function verifyMobileSettings() {
   const field = key => hubControl('mobile-' + key)
   async function select(kind) {
     await field('mode-' + kind).click()
-    await hub().locator('[data-mobile="' + kind + '"] [data-state=off]').waitFor()
+    await hub().locator('[data-mobile="' + kind + '"] .mb-mobile-setup').waitFor()
+    assert.equal(await hub().locator('.mb-mobile-choices .mb-mobile-diagram').count(), 3)
+    assert.equal(await hub().locator('.mb-mobile-steps li[aria-current=step]').count(), 1)
     assert.equal(await field('mode-' + kind).getAttribute('aria-pressed'), 'true')
     assert.equal(await field('invite').count(), 0)
     assert.equal(await field('stopAll').count(), 0)
@@ -492,24 +514,22 @@ async function verifyMobileSettings() {
   await select('tunnel')
   if (await field('startTunnel').count()) {
     assert.ok(await field('startTunnel').isDisabled())
-    assert.equal(await field('minutes').inputValue(), '60')
+    assert.equal(await field('minutes').count(), 0)
     await field('consent').check()
-    await field('minutes').fill('1441')
-    assert.equal(await field('consent').isChecked(), false)
-    assert.ok(await field('startTunnel').isDisabled())
+    assert.ok(await field('startTunnel').isEnabled())
   } else await hub().getByText(t('mobile.tunnel_unsupported')).waitFor()
   await screenshot(hub(), 'mobile-tunnel-settings')
   await select('relay')
   if (await field('relayEnterManually').count()) await field('relayEnterManually').click()
   assert.ok(await field('startRelay').isDisabled())
   assert.equal(await field('relayToken').getAttribute('type'), 'password')
-  assert.equal(await field('relayMinutes').inputValue(), '60')
+  assert.equal(await field('relayMinutes').count(), 0)
   await field('relayUrl').fill('https://example.invalid')
   await field('relayToken').fill('invalid')
   for (const key of ['relayUrl', 'relayToken']) assert.equal(await field(key).getAttribute('aria-invalid'), 'true')
   await field('relayConsent').check()
   assert.ok(await field('startRelay').isDisabled())
-  await field('relayMinutes').fill('30')
+  await field('relayUrl').fill('wss://relay.example.org/v1/link')
   assert.equal(await field('relayConsent').isChecked(), false)
   await select('lan')
   await select('relay')
@@ -541,10 +561,10 @@ async function verifyWelcome() {
   if (review >= 0) assert.ok(review > index)
   const chat = page.locator('.mb-chat')
   const start = chat.locator('[data-memory="start-cobot"]')
-  const input = chat.getByRole('textbox')
+  const input = chat.locator('.mb-chat-main .mb-composer textarea')
   await input.waitFor()
   assert.ok(await input.isEditable(), 'A fresh install is ready to chat')
-  await chat.locator(`header [data-avatar="${defaultAvatar}"]`).waitFor()
+  await chat.locator(`.mb-chat-main header [data-avatar="${defaultAvatar}"]`).waitFor()
   assert.equal(await start.count(), 0)
   assert.equal(await chat.locator('[data-memory="chat-example"]').count(), 3)
   await screenshot(page, 'cobot-welcome')
@@ -561,15 +581,17 @@ async function verifyWelcome() {
     await toggleSidebar.click()
   }
   await assistantGroup.waitFor()
-  const permissions = chat.locator('[data-memory="chat-connectors"]')
-  assert.equal(await permissions.getAttribute('aria-label'), t('crew.capabilities'))
-  await permissions.click()
-  const grants = chat.locator('[data-memory="workspace-grant"]')
+  const overview = await chatOverview(chat)
+  assert.equal(await overview.locator('[data-memory=crew-capabilities]').innerText(), t('crew.capabilities'))
+  assert.deepEqual(await overview.locator('.mb-crew-capability').evaluateAll(nodes => nodes.map(n => n.dataset.id)),
+    ['workspaces', 'connectors', 'automations'])
+  await expand(overview.locator('[data-memory=crew-workspaces]'))
+  const grants = overview.locator('[data-memory="workspace-grant"]')
   await grants.nth(1).waitFor()
   assert.equal(await grants.and(page.locator(':not(:checked)')).count(), 0, 'All workspaces are granted by default')
-  await chat.locator('[data-memory="room-connector"]').first().waitFor()
-  await chat.locator('[data-memory="connector-close"]').click()
-  await chat.locator('[data-memory="chat-settings"]').click()
+  await expand(overview.locator('[data-memory=crew-connectors]'))
+  await overview.locator('[data-memory="room-connector"]').first().waitFor()
+  await chatSettings(chat)
   await expectSettings('general')
   const enabled = hubControl('cobotEnabled')
   assert.ok(await enabled.isChecked(), 'CoBot is on by default')
@@ -1302,14 +1324,14 @@ async function verifySkills(moduleRoot, profile, project, source) {
 async function verifySkillReminder(moduleRoot, profile, project, source) {
   const chat = page.locator('.mb-chat')
   const message = chat.locator('.mb-log .mb-skill-suggestion')
-  const pending = chat.locator('.mb-activity .mb-skill-suggestion')
+  const pending = chat.locator('.mb-activity-layer .mb-skill-suggestion')
   const suggestion = {
     name: 'cobot-learned-preview-access',
     description: copy('发布前检查预览环境的访问范围', 'Check preview access before publishing'),
     body: copy('确认预览链接仅限团队访问。', 'Check that only the team can open the preview.'),
   }
   await launcher().click()
-  await chat.locator('[data-memory="chat-settings"]').click()
+  await chatSettings(chat)
   await settingsTab('learning')
   await hubControl('skillsEnabled').click()
   await hubControl('skillsEnabled').and(page.locator(':checked:enabled')).waitFor()
@@ -1330,12 +1352,12 @@ async function verifySkillReminder(moduleRoot, profile, project, source) {
     await hubControl('skill-approve').waitFor()
     await hub().locator('.mb-skill-detail').filter({ hasText: suggestion.body }).waitFor()
     await backFromHub()
-    await chat.locator('[data-memory="chat-activity"]').click()
+    await chat.locator('.mb-chat-main header [data-memory=chat-activity]').click()
     await pending.filter({ hasText: suggestion.description }).waitFor()
     assert.equal(await pending.locator('strong').textContent(), t('skills.suggestNew', { workspace: 'bblog' }))
     assert.equal(await pending.locator('p').textContent(), suggestion.description)
     assert.ok(await pending.evaluate(node => parseFloat(getComputedStyle(node).borderTopWidth) > 0))
-    await chat.getByText(t('emptyTasks')).waitFor()
+    await chat.locator('.mb-activity-layer').getByText(t('emptyTasks')).waitFor()
     await screenshot(chat, 'chat-skill-activity')
     await pending.locator('[data-memory="skill-dismiss"]').click()
     await pending.waitFor({ state: 'detached' })
@@ -1345,7 +1367,7 @@ async function verifySkillReminder(moduleRoot, profile, project, source) {
     await memory.close()
   }
   await chat.locator('[data-memory="chat-back"]').click()
-  await chat.locator('[data-memory="chat-settings"]').click()
+  await chatSettings(chat)
   await settingsTab('learning')
   await hubControl('skillsEnabled').click()
   await hubControl('skillsEnabled').and(page.locator(':not(:checked)')).waitFor()
@@ -1804,7 +1826,7 @@ async function verifyMentions(chat, input, replies) {
   assert.equal(await references.count(), 2)
   assert.equal(await sent.count(), before, 'Selecting a mention must not send the draft')
   await screenshot(chat, 'chat-references')
-  await chat.locator('[data-memory="chat-settings"]').click()
+  await chatSettings(chat)
   await navigateHub('open-chat')
   assert.equal(await input.inputValue(), mention.prefix)
   assert.equal(await references.count(), 2, 'Remounting keeps the selected references')
@@ -1820,26 +1842,27 @@ async function verifyUI({ personalTitle, ordinaryNote, heartbeatId }, ordinaryId
   const library = panel.locator('.mb-paper')
   await launcher().click()
   const chat = page.locator('.mb-chat')
-  const input = chat.getByRole('textbox')
+  const main = chat.locator('.mb-chat-main')
+  const input = main.locator('.mb-composer textarea')
   async function send(text) {
     await input.fill(text)
-    await chat.getByRole('button', { name: t('send'), exact: true }).click()
-    await chat.locator('textarea:placeholder-shown').waitFor()
+    await main.getByRole('button', { name: t('send'), exact: true }).click()
+    await main.locator('.mb-composer textarea:placeholder-shown').waitFor()
   }
   const examples = chat.locator('[data-memory="chat-example"]')
   await examples.first().waitFor()
   const name = nickname || 'CoBot'
   const chatTitle = nickname || t('cobotTitle')
-  assert.equal(await chat.locator('header h2').textContent(), chatTitle)
+  assert.equal(await main.locator('header h2').textContent(), chatTitle)
   assert.equal(await chat.locator('.mb-welcome h2').textContent(), t('cobotHello', { name }))
   assert.equal(await input.getAttribute('placeholder'), t('write', { name }))
-  const headerAvatar = chat.locator(`header [data-avatar="${defaultAvatar}"]`)
+  const headerAvatar = main.locator(`header [data-avatar="${defaultAvatar}"]`)
   await headerAvatar.waitFor()
   assert.equal(await headerAvatar.getAttribute('width'), '48')
   await verifyChatLayout(chat)
   assert.equal(await chat.locator('[data-memory="chat-manage"]').count(), 0)
-  await chat.locator('header .mb-pet').click()
-  await chat.locator('header [data-mood=petted]').waitFor()
+  await main.locator('header .mb-pet').click()
+  await main.locator('header [data-mood=petted]').waitFor()
   assert.equal(await examples.count(), 3)
   assert.equal(await chat.locator('[data-memory="chat-remind"]').count(), 0)
   await screenshot(chat, 'cobot-examples')
@@ -1861,7 +1884,7 @@ async function verifyUI({ personalTitle, ordinaryNote, heartbeatId }, ordinaryId
   await model.filter({ hasText: 'fixture' }).and(chat.locator(':enabled')).waitFor()
   assert.equal(await input.inputValue(), draft, 'Changing the CoBot model preserves the draft')
   assert.equal(await chat.locator('.mb-message').count(), 0)
-  await chat.locator('[data-memory="chat-settings"]').click()
+  await chatSettings(chat)
   await expectSettings('general')
   assert.equal(await hubControl('open-chat').count(), 1)
   assert.equal(await hubControl('hub-back').count(), 0)
@@ -1870,7 +1893,7 @@ async function verifyUI({ personalTitle, ordinaryNote, heartbeatId }, ordinaryId
   await library.getByText(personalTitle).first().waitFor()
   assert.equal(await hubControl('hub-back').count(), 0)
   await navigateHub('open-chat')
-  await chat.locator('[data-memory="chat-settings"]').click()
+  await chatSettings(chat)
   await hubControl('cobotEnabled').waitFor()
   assert.ok(await hubControl('cobotEnabled').isChecked())
   await settingsTab('limits')
@@ -1883,7 +1906,7 @@ async function verifyUI({ personalTitle, ordinaryNote, heartbeatId }, ordinaryId
   assert.equal(await hostDefault.getAttribute('aria-checked'), 'false', 'An explicit model survives remount without a Save button')
   await page.keyboard.press('Escape')
   await choices.first().waitFor({ state: 'hidden' })
-  const stop = chat.getByRole('button', { name: t('stop'), exact: true })
+  const stop = main.getByRole('button', { name: t('stop'), exact: true })
   const streaming = chat.locator('.mb-message[data-streaming="true"]')
   const replies = chat.locator('.mb-message[data-author="assistant"]:not([data-streaming])')
   await send('Check status')
@@ -1892,16 +1915,16 @@ async function verifyUI({ personalTitle, ordinaryNote, heartbeatId }, ordinaryId
   const elapsed = chat.locator('.mb-typing [aria-live="off"]')
   const before = await elapsed.innerText()
   await until(async () => await elapsed.innerText() !== before, 'the live reply timer', 4000)
-  await chat.locator('header [data-mood=thinking]').waitFor()
+  await main.locator('header [data-mood=thinking]').waitFor()
   await send('Only check docs')
   writeFileSync(release.steer, '')
   await streaming.filter({ hasText: 'Checked' }).waitFor()
   await streaming.locator('[data-mood=speaking]').waitFor()
-  await chat.locator('header [data-mood=speaking]').waitFor()
+  await main.locator('header [data-mood=speaking]').waitFor()
   await launcher().locator('[data-mood=idle]').waitFor()
   assert.doesNotMatch(await streaming.innerText(), /Checked docs/)
   // Remounting the chat must recover the in-flight prefix before any new tokens arrive.
-  await chat.locator('[data-memory="chat-settings"]').click()
+  await chatSettings(chat)
   await navigateHub('open-chat')
   await streaming.filter({ hasText: 'Checked' }).waitFor()
   writeFileSync(release.docs[0], '')
@@ -1920,7 +1943,7 @@ async function verifyUI({ personalTitle, ordinaryNote, heartbeatId }, ordinaryId
   await launcher().locator('time').waitFor()
   const recentAvatar = launcher().locator(`[data-avatar="${defaultAvatar}"]`)
   assert.equal(await recentAvatar.getAttribute('width'), '32')
-  await chat.locator('header [data-mood=idle]').waitFor()
+  await main.locator('header [data-mood=idle]').waitFor()
   assert.ok((await recentAvatar.getAttribute('src')) === (await headerAvatar.getAttribute('src')))
   const still = replies.first().locator('img[data-mood=still]')
   assert.equal(await still.getAttribute('width'), '31')
@@ -1983,9 +2006,9 @@ async function verifyUI({ personalTitle, ordinaryNote, heartbeatId }, ordinaryId
   await answer.waitFor()
   // Hold the delegated project open until an independent CoBot turn finishes.
   await send(delegation.request)
-  const links = chat.locator('[data-memory="chat-project"]').filter({ hasText: delegation.title })
+  const links = main.locator('[data-memory="chat-project"]').filter({ hasText: delegation.title })
   await links.first().waitFor()
-  await chat.locator('header [data-mood=working]').waitFor()
+  await main.locator('header [data-mood=working]').waitFor()
   await until(() => existsSync(release.project + '.started'), 'the delegated project request')
   const sessionId = readFileSync(release.project + '.started', 'utf8')
   const sessionRow = id => page.locator('[data-row-key="session:' + id + '"]')
@@ -2004,9 +2027,9 @@ async function verifyUI({ personalTitle, ordinaryNote, heartbeatId }, ordinaryId
   await ordinaryRow.waitFor()
   assert.equal(await ordinaryRow.locator('[data-memory="assignment-badge"]').count(), 0)
   await stop.waitFor({ state: 'hidden' })
-  await chat.getByPlaceholder(t('write', { name }), { exact: true }).waitFor()
+  await main.getByPlaceholder(t('write', { name }), { exact: true }).waitFor()
   assert.equal(await links.count(), 1, 'Dispatch is acknowledged once before the project finishes')
-  await chat.getByText(delegation.caveat, { exact: true }).waitFor()
+  await main.getByText(delegation.caveat, { exact: true }).waitFor()
   assert.doesNotMatch(await chat.innerText(), /已交给 bblog 工作区处理|I sent this to the bblog workspace/)
   await screenshot(page, 'chat-delegated')
   await delegatedRow.click()
@@ -2032,18 +2055,18 @@ async function verifyUI({ personalTitle, ordinaryNote, heartbeatId }, ordinaryId
   // A heartbeat only needs the model while there is work to follow up on.
   writeFileSync(trigger, heartbeatId)
   await until(() => existsSync(heartbeatStarted), 'the first heartbeat text delta')
-  const activity = chat.locator('.mb-activity')
+  const activity = chat.locator('.mb-activity-layer .mb-activity')
   await input.fill(delegation.followUp)
   const boardSize = mode === 'web' && page.viewportSize()
   if (boardSize) await page.setViewportSize({ width: 1640, height: 900 })
-  await chat.locator('header [data-memory="chat-activity"]').click()
+  await main.locator('header [data-memory="chat-activity"]').click()
   await activity.locator('[data-memory="chat-journal"]').waitFor()
   assert.equal(await activity.locator('.mb-center-events').count(), 0)
   const currentTask = activity.locator('[data-group=active] [data-memory=task-toggle]').filter({ hasText: delegation.title })
   const activeLane = activity.locator('[data-memory=task-lane-active]')
   if (await activeLane.isVisible()) await activeLane.click()
   await currentTask.waitFor()
-  await chat.locator('header [data-badge=active]').waitFor()
+  await main.locator('header [data-badge=active]').waitFor()
   if (boardSize) {
     const split = activity.locator('[data-memory=task-resize]')
     await split.waitFor()
@@ -2111,7 +2134,7 @@ async function verifyUI({ personalTitle, ordinaryNote, heartbeatId }, ordinaryId
     const expand = activity.locator('[data-memory=task-expand]')
     await expand.click()
     await activity.locator('[data-memory=task-expand][aria-pressed=true]').waitFor()
-    assert.ok(await chat.locator('.mb-chat-main').evaluate(el => el.inert))
+    assert.ok(await main.evaluate(el => el.inert))
     assert.ok(Math.abs(await width() - normal.shell) <= 1)
     await expand.click()
     await verifyTaskSplit(chat)
@@ -2133,8 +2156,8 @@ async function verifyUI({ personalTitle, ordinaryNote, heartbeatId }, ordinaryId
     await screenshot(chat, 'task-detail-938')
     await page.setViewportSize({ width: 470, height: 740 })
     await activity.locator('[data-memory=task-resize]').waitFor({ state: 'hidden' })
-    await narrow('.mb-activity', 'task-detail-narrow')
-    assert.ok(await chat.locator('.mb-chat-main').evaluate(el => el.inert))
+    await narrow('.mb-activity-layer .mb-activity', 'task-detail-narrow')
+    assert.ok(await main.evaluate(el => el.inert))
     assert.equal(await activeCard.getAttribute('data-task-id'), currentId)
     await sizeTaskBoard(chat)
     await verifyTaskSplit(chat)
@@ -2144,21 +2167,29 @@ async function verifyUI({ personalTitle, ordinaryNote, heartbeatId }, ordinaryId
     await verifyTaskSplit(chat)
   }
   await screenshot(chat, 'chat-task-center')
-  await chat.locator('[data-memory="chat-back"]').press('Escape')
+  await activity.locator('[data-memory="chat-back"]').press('Escape')
   await currentTask.waitFor()
-  await chat.locator('[data-memory="chat-back"]').press('Escape')
+  await activity.locator('[data-memory="chat-back"]').press('Escape')
   await activity.waitFor({ state: 'hidden' })
-  assert.ok(await chat.locator('[data-memory="chat-activity"]').evaluate(node => node === document.activeElement),
+  assert.ok(await main.locator('header [data-memory=chat-activity]').evaluate(node => node === document.activeElement),
     'Closing the drawer returns focus to its trigger')
-  if (boardSize) await page.setViewportSize(boardSize)
+  if (boardSize) {
+    const overview = chat.locator('.mb-crew-overview:visible')
+    const task = overview.locator('.mb-overview-task[data-task-id="' + currentId + '"]')
+    await task.locator('[data-memory=crew-overview-detail]').click()
+    assert.equal(await activeCard.getAttribute('data-task-id'), currentId)
+    await activity.locator('[data-memory=chat-back]').click()
+    await overview.waitFor()
+    await page.setViewportSize(boardSize)
+  }
   assert.equal(await input.inputValue(), delegation.followUp, 'Closing the drawer preserves the draft')
-  await chat.locator('[data-memory=task-open]').first().click()
+  await main.locator('[data-memory=task-open]').first().click()
   assert.equal(await activeCard.getAttribute('data-task-id'), currentId, 'The dispatch link selects its own task')
   await activity.locator('[data-memory=task-origin]').click()
   await chat.locator('.mb-message[data-author=user]:focus').filter({ hasText: delegation.request }).waitFor()
-  await chat.locator('[data-memory=task-open]').first().click()
+  await main.locator('[data-memory=task-open]').first().click()
   await activity.locator('[data-memory=task-follow]').click()
-  const reference = chat.locator('[data-memory=task-reference]').filter({ hasText: delegation.title })
+  const reference = main.locator('[data-memory=task-reference]').filter({ hasText: delegation.title })
   await reference.waitFor()
   assert.equal(await input.inputValue(), delegation.followUp, 'Following a task preserves the current draft')
   await reference.click()
@@ -2192,7 +2223,7 @@ async function verifyUI({ personalTitle, ordinaryNote, heartbeatId }, ordinaryId
   // Markdown can remount between waitFor() and measurement. Reacquire both
   // boxes in that case, keeping the same visibility assertion below.
   const [viewport, box] = await until(async () => {
-    const boxes = await Promise.all([chat.locator('.mb-thread').boundingBox(), commands.boundingBox()])
+    const boxes = await Promise.all([main.locator('.mb-thread').boundingBox(), commands.boundingBox()])
     return boxes.every(Boolean) && boxes
   }, 'the expanded command and chat viewport', 3000)
   assert.ok(box.y >= viewport.y && box.y + box.height <= viewport.y + viewport.height,
@@ -2211,10 +2242,10 @@ async function verifyUI({ personalTitle, ordinaryNote, heartbeatId }, ordinaryId
   await report.waitFor()
   assert.equal(await report.count(), 1, 'Returning to CoBot does not replay the completion report')
   assert.equal(await chat.locator('[data-memory="chat-schedule"]').count(), 0)
-  const avatarId = await chat.locator('.mb-avatar').first().getAttribute('data-avatar')
+  const avatarId = await main.locator('header .mb-avatar').getAttribute('data-avatar')
   assert.ok(avatarId)
-  await chat.locator('[data-memory="chat-activity"]').click()
-  await chat.locator('[data-memory="chat-journal"]').click()
+  await main.locator('header [data-memory=chat-activity]').click()
+  await activity.locator('[data-memory="chat-journal"]').click()
   assert.equal(await hubControl('activity-source').inputValue(), 'cobot')
   const cobotEntries = hubControl('activity-entry').and(page.locator('[data-source=cobot]'))
   await cobotEntries.and(page.locator('[data-kind=task]')).first().waitFor()
@@ -2231,10 +2262,15 @@ async function verifyUI({ personalTitle, ordinaryNote, heartbeatId }, ordinaryId
     await input.waitFor()
     await narrow('.mb-chat', 'narrow')
     await verifyChatLayout(chat)
+    const overview = await chatOverview(chat)
+    await main.waitFor({ state: 'hidden' })
+    assert.ok(await overview.evaluate(node => node.scrollWidth <= node.clientWidth + 1))
+    await overview.locator('[data-memory=crew-close]').click()
+    await input.waitFor()
   }
   await verifyMentions(chat, input, replies)
   await stop.waitFor({ state: 'hidden' })
-  await chat.locator('[data-memory="chat-settings"]').click()
+  await chatSettings(chat)
   await navigateHub('usage')
   await selectReport('usage', 'report-scope-all')
   await hubControl('report-detail').first().waitFor()
@@ -2262,7 +2298,7 @@ async function verifyUI({ personalTitle, ordinaryNote, heartbeatId }, ordinaryId
   writeFileSync(release.history, '')
   await until(() => existsSync(release.history + '.ready'), 'the paged CoBot history')
   await navigateHub('open-chat')
-  const thread = chat.locator('.mb-thread')
+  const thread = main.locator('.mb-thread')
   const history = replies.filter({ hasText: 'History item ' })
   const item = number => history.getByText('History item ' + number, { exact: true })
   await item(33).waitFor()
@@ -2323,6 +2359,12 @@ async function verifyUI({ personalTitle, ordinaryNote, heartbeatId }, ordinaryId
     await open.click()
     const expanded = activity.locator('article[data-expanded=true]')
     const card = expanded.locator('.mb-worktrees')
+    const results = expanded.locator('.mb-center-reviews')
+    const assignmentResult = async toggle => {
+      const id = await toggle.getAttribute('data-session-id')
+      assert.ok(id)
+      return results.locator('.mb-center-result[data-session-id="' + id + '"]')
+    }
     const closeCenter = () => activity.locator('[data-memory=chat-back]').click()
     const toggles = card.locator('[data-memory=tree-toggle]')
     const branches = toggles.locator('.mb-tree-name')
@@ -2345,7 +2387,7 @@ async function verifyUI({ personalTitle, ordinaryNote, heartbeatId }, ordinaryId
       assert.equal(await card.locator('[data-memory=tree-stop]').count(), 0)
       await execution.filter({ hasText: 'executor' }).filter({ hasText: index ? /high/i : /low/i }).waitFor()
       if (teams) await execution.getByText(t(index ? 'worktree.enabled' : 'worktree.disabled'), { exact: true }).waitFor()
-      if (index) await narrow('.mb-activity', 'task-worktree-expanded-narrow')
+      if (index) await narrow('.mb-activity-layer .mb-activity', 'task-worktree-expanded-narrow')
       await expand(toggle, false)
     }
     const previous = page.viewportSize()
@@ -2367,13 +2409,13 @@ async function verifyUI({ personalTitle, ordinaryNote, heartbeatId }, ordinaryId
     }
     assert.equal(git(repo, 'ls-files', '*.txt'), '')
     writeFileSync(release.trees, '')
-    const stats = toggles.locator('.mb-tree-stats')
-    await stats.filter({ hasText: '+1' }).nth(1).waitFor()
+    await results.locator('[data-memory=tree-review]').nth(1).waitFor()
+    assert.equal(await card.locator('.mb-tree-stats, .mb-tree-dirty, [data-memory=tree-review]').count(), 0)
     assert.equal(await card.count(), 1, 'Completed assignments stay in one workspace')
     await expand(toggles.first())
-    const details = card.locator('.mb-tree-result')
+    const details = (await assignmentResult(toggles.first())).locator('.mb-tree-result')
     await details.waitFor()
-    await card.locator('[data-memory=tree-file]').filter({ hasText: /[01]\.txt/ }).waitFor()
+    assert.equal(await card.locator('[data-memory=tree-file]').count(), 0)
     if (!await details.evaluate(node => node.open)) await details.locator('summary').click()
     await details.getByText('Committed the change for review.').waitFor()
     await screenshot(chat, 'task-worktree-expanded')
@@ -2395,7 +2437,7 @@ async function verifyUI({ personalTitle, ordinaryNote, heartbeatId }, ordinaryId
     assert.equal(await expanded.getAttribute('data-task-id'), taskId)
     assert.equal(await toggles.count(), 3, 'The verification stays with both worktrees in the same workspace')
     await toggles.filter({ hasText: delegation.check }).locator('[data-kind=original]').waitFor()
-    await toggles.getByText(t('worktree.state.changes'), { exact: true }).nth(1).waitFor()
+    await results.getByText(t('worktree.state.changes'), { exact: true }).nth(1).waitFor()
     const manual = expanded.locator('[data-memory=tree-pick], [data-memory=tree-select], [data-memory=tree-integrate], [data-memory=tree-existing]')
     assert.equal(await manual.count(), 0, 'Completed changes do not prompt for a branch selection')
     assert.equal(await toggles.locator('[data-kind=integratedTree]').count(), 0)
@@ -2412,9 +2454,10 @@ async function verifyUI({ personalTitle, ordinaryNote, heartbeatId }, ordinaryId
     // Wait for the Git status response. A failed verdict must remain visible
     // when the host also reports that the worktree requires a retest.
     const combined = card.locator('.mb-project').filter({ has: page.locator('[data-kind=integratedTree]') })
-    await combined.locator('.mb-tree-outcome').filter({ hasText: t('worktree.outcome.failed') }).waitFor()
+    const combinedResult = await assignmentResult(combined.locator('[data-memory=tree-toggle]'))
+    await combinedResult.getByText(t('worktree.outcome.failed'), { exact: true }).waitFor()
     assert.equal(await toggles.count(), 4, 'The integration is a follow-up in the same task')
-    await combined.getByText(t('worktree.integration', { count: 2 })).waitFor()
+    await combined.locator('.mb-tree-outcome').filter({ hasText: t('worktree.sources') }).waitFor()
     assert.equal(await manual.count(), 0)
     await expanded.getByText(t('center.retest'), { exact: true }).waitFor()
     assert.equal(await input.inputValue(), '')
@@ -2424,7 +2467,7 @@ async function verifyUI({ personalTitle, ordinaryNote, heartbeatId }, ordinaryId
     await combined.locator('[data-memory=tree-report]').waitFor()
     await execution.filter({ hasText: 'fixture' }).waitFor()
     assert.doesNotMatch(await execution.innerText(), /executor/, 'Delegating with a model leaves the host default intact')
-    await combined.locator('[data-memory=tree-review]').click()
+    await combinedResult.locator('[data-memory=tree-review]').click()
     const combinedReview = chat.locator('.mb-tree-review')
     await combinedReview.getByText(t('worktree.retest')).waitFor()
     assert.equal(await combinedReview.locator('[data-memory="tree-merge"]').count(), 0)
@@ -2440,8 +2483,8 @@ async function verifyUI({ personalTitle, ordinaryNote, heartbeatId }, ordinaryId
         await screenshot(chat, 'chat-direct-review')
         await chat.locator('[data-memory=chat-confirm]').click()
       } else {
-        await expand(toggles.filter({ hasText: delegation.titles[1] }))
-        await card.locator('[data-memory=tree-review]').click()
+        const change = await assignmentResult(toggles.filter({ hasText: delegation.titles[1] }))
+        await change.locator('[data-memory=tree-review]').click()
       }
       const review = chat.locator('.mb-tree-review')
       await review.locator('.mb-diff-line[data-change="add"] code').filter({ hasText: 'Isolated edit' }).waitFor()
@@ -2458,7 +2501,7 @@ async function verifyUI({ personalTitle, ordinaryNote, heartbeatId }, ordinaryId
         await taskDetails.click()
         assert.equal(await expanded.getAttribute('data-task-id'), taskId)
       }
-      await card.getByText(t('worktree.' + (op === 'merge' ? 'merged' : 'discarded'))).waitFor()
+      await results.getByText(t('worktree.' + (op === 'merge' ? 'merged' : 'discarded'))).waitFor()
     }
     assert.match(git(repo, 'ls-files', '*.txt'), /^[01]\.txt$/)
     await closeCenter()
@@ -2472,7 +2515,7 @@ async function verifyUI({ personalTitle, ordinaryNote, heartbeatId }, ordinaryId
     await screenshot(chat, 'chat-task-events')
     // Cancel the original task after its failed check, retaining the merge and its evidence.
     await page.setViewportSize({ width: 1640, height: 900 })
-    await chat.locator('[data-memory=chat-activity]').click()
+    await main.locator('header [data-memory=chat-activity]').click()
     const retry = activity.locator('[data-group=attention] .mb-center-card').filter({ hasText: t('center.retest') })
     await retry.hover()
     assert.equal(await retry.getAttribute('data-task-id'), taskId)
@@ -2491,7 +2534,7 @@ async function verifyUI({ personalTitle, ordinaryNote, heartbeatId }, ordinaryId
     await cancelled.locator('[data-memory=task-open]').click()
     assert.equal(await expanded.getAttribute('data-task-id'), taskId)
     await expand(combined.locator('[data-memory=tree-toggle]'))
-    await combined.locator('[data-memory=tree-review]').waitFor()
+    await combinedResult.locator('[data-memory=tree-review]').waitFor()
     assert.equal(await expanded.locator('[data-memory=task-cancel]').count(), 0)
     await sizeTaskBoard(chat)
     await verifyTaskSplit(chat)
@@ -2509,7 +2552,7 @@ async function verifyUI({ personalTitle, ordinaryNote, heartbeatId }, ordinaryId
     await screenshot(chat, 'task-chat-reply-938')
     await activity.locator('[data-memory=chat-back]').click()
     await activity.waitFor({ state: 'hidden' })
-    assert.equal((await chat.locator('.mb-chat-main').boundingBox()).width, (await chat.boundingBox()).width)
+    await verifyChatLayout(chat)
   }
   for (const width of mode === 'web' ? [470, 1360] : [null]) {
     if (width) await page.setViewportSize({ width, height: 800 })
@@ -2657,7 +2700,7 @@ fi
     // Only the full UI suite pauses the scheduled check to test silent delivery.
     writeFileSync(release.heartbeat, '')
     const { verifyCrew } = await import('./crew.mjs')
-    // Leave a temporary uncommitted file in one source worktree. The overview
+    // Leave a temporary uncommitted file in one source worktree. Task results
     // must react to an actual Git inspection, independently of the model reply.
     const worktrees = () => execFileSync('git', ['-C', repo, 'worktree', 'list', '--porcelain', '-z'], { encoding: 'utf8' })
     async function withPendingChange(verify) {
@@ -2676,8 +2719,10 @@ fi
       return { trees: worktrees(), change }
     }
     await verifyCrew(page, seed.workspaceId, screenshot, (suffix = '') => writeFileSync(release.project + suffix, 'done'),
-      crewExample, withPendingChange, projectSnapshot)
-    console.log(process.env.DSH_COBOT_ROW_ACTIONS_ONLY
+      crewExample, withPendingChange, projectSnapshot, openExample)
+    console.log(process.env.DSH_COBOT_HANDOFF_ONLY
+      ? 'Verified session handoff, source navigation, cross-workspace delivery and Bot reassignment with DSH ' + hostVersion
+      : process.env.DSH_COBOT_ROW_ACTIONS_ONLY
       ? 'Verified sidebar Bot settings and deletion, protected rows, keyboard focus, and narrow row layout with DSH ' + hostVersion
       : 'Verified crew chat, queued messages, task supplements, concurrent dispatch trees, conversation overview and settings, independent assistant and bot permissions, workspace grants and revocation, tag editing and lookup, pinning, task delivery, reversible session archiving, memory, automations and room reminder delivery with DSH ' + hostVersion)
   } else {

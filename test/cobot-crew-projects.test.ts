@@ -8,6 +8,7 @@ import { crewProjects } from '../src/cobot-crew-projects.ts'
 import { toolDetail, toolOutput } from '../src/cobot-crew-details.ts'
 import { CrewStore } from '../src/cobot-crew-store.ts'
 import { crewTools } from '../src/cobot-crew-tools.ts'
+import { setDispatchPolicy, type DispatchPolicy } from '../src/cobot-dispatch-policy.ts'
 import { taskItems } from '../src/cobot-items.ts'
 import { Ledger } from '../src/cobot-ledger.ts'
 import { projects, type Live } from '../src/cobot-projects.ts'
@@ -113,10 +114,11 @@ function fixture(t: TestContext) {
   return { state, ledger, api, crew, input, send, owner, workspace, agents, teams, access, config, services, memory, controller }
 }
 
-function planner(t: TestContext, text = 'Deliver both features and run the combined checks', group = false) {
+function planner(t: TestContext, text = 'Deliver both features and run the combined checks', group = false, policy?: DispatchPolicy) {
   const f = fixture(t)
   const store = new CrewStore(f.state)
   const bot = store.saveBot({ name: 'Cafe', workspaceIds: ['demo'] }, f.config.workspaces)
+  if (policy) setDispatchPolicy(f.state, bot.id, policy)
   const room = group ? store.saveGroup({ name: 'Release', members: [bot.id, 'cobot'] }).id : bot.id
   const request = store.append(room, 'user', text)
   const { tools } = crewTools(f.memory, store, { bot, room, groupDelegate: group, direct: true, request, projects: f.crew,
@@ -125,7 +127,7 @@ function planner(t: TestContext, text = 'Deliver both features and run the combi
   const run = (args: any) => tools.cobot_task.run({ workspace: 'demo', ...args })
   const delegate = (key: string, overrides = {}) => run({ action: 'delegate', key, title: key, brief: 'Implement ' + key,
     worktree: true, team: key === 'pricing', ...overrides })
-  return { ...f, store, room, bot, request, delegate, run }
+  return { ...f, store, room, bot, request, delegate, run, taskTool: tools.cobot_task }
 }
 
 function finish(f: ReturnType<typeof planner>, sessionId: string, text: string) {
@@ -197,21 +199,26 @@ test('private task phases follow dispatch, owner input, integration and the fina
     assert.equal(item.requestId, f.request.id)
   }
   phase('dispatching')
+  const pet = () => f.crew.petTasks(f.store).tasks.map(item => item.kind)
+  assert.deepEqual(pet(), ['working'])
   f.ledger.update(first, 'running')
   phase('executing')
   for (const status of ['waiting', 'blocked', 'paused', 'resume_required', 'uncertain']) {
     f.ledger.update(second, status, true)
     phase('waiting')
+    assert.deepEqual(pet(), ['attention'])
   }
   f.access.writable = false
   phase('waiting', false)
   f.access.writable = true
   f.access.denied = second.sessionId
   phase('executing', false)
+  assert.deepEqual(pet(), [])
   f.access.denied = ''
   finish(f, first.sessionId, 'First result')
   finish(f, second.sessionId, 'Second result')
   phase('summarizing', false)
+  assert.deepEqual(pet(), ['working'])
   f.memory.model = async ({ tools }) => {
     phase('summarizing', false)
     return { text: (await tools!.cobot_task.run({ action: 'await_user', reply: 'Which should we test?' }))[chatReply] }
@@ -219,6 +226,7 @@ test('private task phases follow dispatch, owner input, integration and the fina
   await f.crew.followUp(f.store, f.room, task.id)!.run(f.controller.signal, () => true)
   assert.equal(f.ledger.task(task.id).status, 'active')
   phase('awaiting_user')
+  assert.deepEqual(pet(), ['attention'])
   assert.equal(card().question, 'Which should we test?')
   f.store.removeMessage(f.room, card().replyId!)
   assert.equal(card().question, undefined)
@@ -722,6 +730,36 @@ test('an exhausted session does not prevent follow-up on a different assignment'
   assert.equal(f.crew.tasks(f.room)[0].replyId, messages[2].id)
 })
 
+for (const group of [false, true]) test('the pet sees one authorized task after final delivery, group=' + group, async t => {
+  const f = planner(t, 'Private request', group)
+  const { crew, store, room, bot, ledger } = f
+  await f.delegate('pricing')
+  await f.delegate('ticket')
+  const [task] = ledger.activeTasks()
+  const pet = () => crew.petTasks(store)
+  finish(f, f.workspace.sessionIds[0], 'first private result')
+  await waitForMore(f, task.id)
+  assert.equal(pet().revision, 0)
+  assert.deepEqual(pet().tasks.map(t => t.kind), ['working'])
+  finish(f, f.workspace.sessionIds[1], 'second private result')
+  f.memory.model = async ({ tools }) => {
+    assert.equal(pet().revision, 0)
+    const reply = 'Private summary'
+    return { text: group ? reply : (await tools!.cobot_task.run({ action: 'finish', reply }))[chatReply] }
+  }
+  await crew.followUp(store, room, task.id)!.run(f.controller.signal, () => true)
+  assert.deepEqual(pet(), { revision: 1, tasks: [{ taskId: task.id, room, name: bot.name, revision: 1, kind: 'complete' }] })
+  store.saveBot({ id: bot.id, petMuted: true })
+  assert.deepEqual(pet().tasks, [])
+  store.saveBot({ id: bot.id, petMuted: false })
+  assert.equal(pet().tasks[0].revision, 1)
+  f.access.erased = true
+  assert.deepEqual(pet().tasks, [])
+  f.access.erased = false
+  store.setWorkspaces(bot.id, [], ['demo'])
+  assert.deepEqual(pet().tasks, [])
+})
+
 for (const group of [false, true]) test('independent documents get one summary in the original ' +
   (group ? 'group' : 'private chat') + ' without integration', async t => {
   const f = planner(t, 'Write separate guides for readers and editors and summarize both here.', group)
@@ -1189,10 +1227,7 @@ test('model tools expose only the speaker’s workspaces, including consultation
   assert.equal(turn('cobot').tools.cobot_workspace, undefined)
 })
 
-test('bot assignments and receipt-based integration prefer the speaker’s provider even when the owner uses another', async t => {
-  const f = planner(t)
-  f.bot.model = { provider: 'speaker', model: 'planner' }
-  f.owner.model = { current: () => ({ provider: 'owner', model: 'planner' }) }
+function modelCatalog(f: ReturnType<typeof planner>) {
   Object.assign(f.services, { llm: {
     listProviders: () => [{ id: 'owner' }, { id: 'speaker' }],
     listModels: () => [{ id: 'shared' }],
@@ -1206,6 +1241,74 @@ test('bot assignments and receipt-based integration prefer the speaker’s provi
     f.agents.get(input.sessionId)!.model = { current: () => selected, select: route => { selected = route } }
     return result
   }
+}
+
+test('a group uses the accepting bot’s choices, even when the owner has a different fixed model', async t => {
+  const allowed = { provider: 'speaker', model: 'shared' }
+  const outside = { provider: 'owner', model: 'shared' }
+  const f = planner(t, 'Group request', true, { mode: 'auto', models: [allowed], preference: 'economy' })
+  modelCatalog(f)
+  setDispatchPolicy(f.state, 'cobot', { mode: 'fixed', models: [outside], preference: 'balanced' })
+  assert.match(f.taskTool.description, /Favor lower cost/)
+  assert.doesNotMatch(f.taskTool.description, /before upgrading|stronger model/i)
+  const list = await f.run({ action: 'list', scope: 'models' })
+  assert.deepEqual(list.executionModels.map(m => m.provider), ['speaker'])
+  assert.deepEqual(await f.delegate('outside', outside), { error: 'model_unavailable' })
+  assert.equal(f.workspace.sessionIds.length, 0)
+  await f.delegate('inside', allowed)
+  assert.deepEqual(f.workspace.sessionIds.map(id => f.agents.get(id)!.model!.current()), [allowed])
+})
+
+test('the default smart planner can select models across providers without a saved policy', async t => {
+  const f = planner(t)
+  modelCatalog(f)
+  assert.match(f.taskTool.description, /fit each new assignment from all available models/)
+  assert.doesNotMatch(f.taskTool.description, /before upgrading|stronger model/i)
+  const list = await f.run({ action: 'list', scope: 'models' })
+  assert.deepEqual(list.executionModels.map(m => m.provider).sort(), ['owner', 'speaker'])
+})
+
+test('neutral dispatch leaves the choice of model and optional reasoning effort to the planner', async t => {
+  const a = { provider: 'owner', model: 'shared' }
+  const b = { provider: 'speaker', model: 'shared' }
+  const f = planner(t, 'Private request', false, { mode: 'auto', models: [a, b], preference: 'balanced' })
+  modelCatalog(f)
+  assert.match(f.taskTool.description, /fit each new assignment/)
+  assert.doesNotMatch(f.taskTool.description, /\bcost\b|\bquality\b/i)
+  await f.delegate('first', b)
+  await f.delegate('second', { ...a, reasoningEffort: 'high' })
+  assert.deepEqual(f.workspace.sessionIds.map(id => f.agents.get(id)!.model!.current()), [
+    b, { ...a, reasoningEffort: 'high' },
+  ])
+})
+
+test('a pinned model still accepts a supported effort without requiring one', async t => {
+  const route = { provider: 'speaker', model: 'shared' }
+  const f = planner(t, 'Private request', false, { mode: 'fixed', models: [route], preference: 'balanced' })
+  modelCatalog(f)
+  await f.delegate('first', { reasoningEffort: 'low' })
+  await f.delegate('second')
+  assert.deepEqual(f.workspace.sessionIds.map(id => f.agents.get(id)!.model!.current()), [
+    { ...route, reasoningEffort: 'low' }, route,
+  ])
+})
+
+test('a pinned route ignores incompatible tool choices and never falls back when it disappears', async t => {
+  const route = { provider: 'speaker', model: 'shared' }
+  const f = planner(t, 'Private request', false, { mode: 'fixed', models: [route], preference: 'balanced' })
+  modelCatalog(f)
+  await f.delegate('first', { provider: 'owner', model: 'shared', reasoningEffort: 'high' })
+  assert.deepEqual(f.workspace.sessionIds.map(id => f.agents.get(id)!.model!.current()), [route])
+  f.memory.ctx.get('llm').isModelInCatalog = provider => provider === 'owner'
+  assert.deepEqual(await f.delegate('second'), { error: 'model_unavailable' })
+  assert.equal(f.workspace.sessionIds.length, 1)
+})
+
+test('bot assignments and receipt-based integration prefer the speaker’s provider even when the owner uses another', async t => {
+  const f = planner(t)
+  f.bot.model = { provider: 'speaker', model: 'planner' }
+  f.owner.model = { current: () => ({ provider: 'owner', model: 'planner' }) }
+  modelCatalog(f)
   const list = await f.run({ action: 'list', scope: 'models' })
   assert.equal(list.preferredProvider, 'speaker')
   assert.deepEqual(list.executionModels.map(m => m.provider), ['speaker', 'owner'])
@@ -1887,6 +1990,51 @@ test('an owner can use a reference as context for a separate assignment without 
   assert.deepEqual(f.store.supplements(f.room, f.request.id), [])
 })
 
+test('a short decision follows the quoted question across two tasks and resumes immediately after the chat turn', async t => {
+  const f = planner(t, '调整新建助手的头像')
+  await f.delegate('portrait')
+  const [portrait] = f.ledger.activeTasks()
+  const other = ownerTurn(f, '调整设置页')
+  await other.run({ action: 'delegate', workspace: 'demo', key: 'settings', title: 'Settings', worktree: true })
+  const settings = f.ledger.activeTasks().find(task => task.id !== portrait.id)!
+  for (const [i, task] of [portrait, settings].entries()) {
+    finish(f, f.workspace.sessionIds[i], 'Done')
+    f.memory.model = async ({ tools }) => ({ text: (await tools!.cobot_task.run({
+      action: 'await_user', reply: i ? '需要预览吗？' : '要验证头像吗？',
+    }))[chatReply] })
+    await f.crew.followUp(f.store, f.room, task.id)!.run(f.controller.signal, () => true)
+  }
+  const quote = f.store.append(f.room, 'user', '头像的进度呢？', undefined, undefined, undefined, f.request.id)
+  f.store.append(f.room, f.room, '已修改。继续验证头像吗？', undefined, undefined, undefined, quote.id)
+  Object.assign(f.memory, { active: () => false, pipeline: { jobs: new Jobs(f.state) } })
+  const service = cobotCrew(f.memory, f.crew, () => true, async () => {}, undefined, () => true)
+  const turns = []
+  f.memory.model = async ({ input, tools }) => {
+    turns.push(input)
+    if (input.results) {
+      const answer = await tools!.cobot_task.run({ action: 'finish', reply: '已验证' })
+      return { text: answer[chatReply] }
+    }
+    const ref = input.history.at(-1)[2].split('=')[1]
+    const saved = await tools!.cobot_task.run({ action: 'supplement', ref, reply: '继续验证' })
+    return { text: saved[chatReply] }
+  }
+  await service.call({ action: 'send', room: f.room, text: '可以' }, f.controller.signal)
+  await new Promise(resolve => setImmediate(resolve))
+  const [chat, follow] = turns
+  assert.equal(turns.length, 2)
+  assert.equal(chat.activeTasks.length, 2)
+  const target = chat.activeTasks.find(task => task.goal === f.request.text)
+  assert.ok(target.continueRef)
+  assert.deepEqual(chat.history.slice(-2).map(row => row[2]), Array(2).fill('taskRef=' + target.ref))
+  assert.doesNotMatch(JSON.stringify(chat), new RegExp(portrait.id + '|' + settings.id))
+  assert.equal(follow.owner, f.request.text)
+  assert.deepEqual(follow.supplements, ['可以'])
+  assert.equal(f.ledger.task(portrait.id).status, 'ended')
+  assert.deepEqual(f.store.supplements(f.room, other.request.id), [])
+  assert.equal(f.crew.roomProgress(f.store).get(f.room)?.attentionCount, 1)
+})
+
 test('an owner decision preserves the exact task and session', async t => {
   const f = planner(t, 'Choose A or B, then continue the same checkout.')
   await f.delegate('pricing', { worktree: false })
@@ -1903,18 +2051,19 @@ test('an owner decision preserves the exact task and session', async t => {
   const cards = () => f.crew.tasks(f.room, [], f.bot, true)
   assert.equal(cards()[0].phase, 'awaiting_user')
   assert.equal(cards()[0].canReference, true)
-  assert.equal(f.crew.attentionCounts(f.store).get(f.room), 1)
+  assert.equal(f.crew.roomProgress(f.store).get(f.room)?.taskState, 'waiting')
   assert.equal(f.crew.followUp(f.store, f.room, task.id), undefined)
   assert.throws(() => f.crew.checkRemoval(f.room), /task_in_progress/)
   const turn = ownerTurn(f, 'Choose B and finish the acceptance check')
   assert.equal(turn.capabilities.activeTasks[0].phase, 'awaiting_user')
+  assert.equal(turn.capabilities.activeTasks[0].question, 'Pick A or B?')
   const { results } = await turn.run({ action: 'results', ref: 't1' })
   assert.equal(results[0].canContinue, true)
   const issued = await turn.run({ action: 'continue', ref: results[0].ref, brief: turn.request.text })
   assert.equal(issued.dispatched, true, issued.error)
   assert.deepEqual(f.workspace.sessionIds, [id])
   assert.equal(cards()[0].phase, 'dispatching')
-  assert.equal(f.crew.attentionCounts(f.store).size, 0)
+  assert.equal(f.crew.roomProgress(f.store).get(f.room)?.taskState, 'resuming')
   finish(f, id, 'B verified')
   f.memory.model = async ({ tools }) => ({ text: (await tools!.cobot_task.run({ action: 'finish', reply: 'B done' }))[chatReply] })
   await f.crew.followUp(f.store, f.room, task.id)!.run(f.controller.signal, () => true)
@@ -1957,6 +2106,8 @@ for (const reason of ['budget', 'error', 'aborted']) test('manual summary retry 
   const card = f.crew.tasks(f.room, [], f.bot, true)[0]
   assert.equal(card.phase, 'report_failed')
   assert.equal(card.canRetryReport, true)
+  assert.deepEqual(f.crew.petTasks(f.store).tasks.map(t => t.kind), reason === 'aborted' ? [] : ['failed'])
+  assert.equal(f.crew.petTasks(f.store).revision, reason === 'aborted' ? 0 : 1)
   assert.equal(f.crew.followUp(f.store, f.room, task.id), undefined)
   f.memory.model = async ({ tools, input }) => {
     const tool = tools!.cobot_task
@@ -2182,6 +2333,102 @@ test('automatic extra assignments consume the task and daily budgets exactly onc
   assert.equal(f.ledger.task(task.id).remaining, task.remaining - 1)
   assert.equal(f.state.get('cobotDelegations', { count: 0 }).count, 1)
   assert.equal(f.workspace.sessionIds.length, 2)
+})
+
+test('the owner can finish one waiting private task without sending a report or changing its resources', async t => {
+  const f = deliveryFixture(t)
+  Object.assign(f.memory, { pipeline: { jobs: new Jobs(f.state) } })
+  const service = cobotCrew(f.memory, f.crew, () => true, async () => {})
+  const { room, ledger } = f
+  const run = (taskId: string) => service.call({ action: 'finishTask', room, taskId }, f.controller.signal)
+  await f.delegate('pricing')
+  const [task] = ledger.activeTasks()
+  const [id] = f.workspace.sessionIds
+  const card = () => service.taskLinks(room, [task.id])[0]
+  assert.equal(card().canFinish, undefined)
+  await assert.rejects(run(task.id), /task_unavailable/)
+  finish(f, id, 'Pricing ready')
+  await assert.rejects(run(task.id), /task_unavailable/)
+  f.memory.model = async ({ tools }) => ({
+    text: (await tools!.cobot_task.run({ action: 'await_user', reply: 'Apply this change?' }))[chatReply],
+  })
+  await f.report(task.id)
+  assert.equal(card().canFinish, true)
+  const { tasks } = await service.call({ action: 'chat', room }, f.controller.signal)
+  assert.equal(tasks[0].canFinish, true)
+  const other = ownerTurn(f, 'Check the invoice separately')
+  await other.run({ action: 'delegate', workspace: 'demo', key: 'invoice', title: 'Invoice', brief: 'Verify' })
+  const sibling = ledger.activeTasks().find(entry => entry.id !== task.id)!
+  finish(f, f.workspace.sessionIds[1], 'Invoice ready')
+  f.memory.model = async () => { throw Error('offline') }
+  await f.report(sibling.id)
+  const messages = f.store.messages(room, 20)
+  const tree = ledger.worktree(id)
+  assert.equal(f.crew.roomProgress(f.store).get(room)?.attentionCount, 2)
+  assert.deepEqual(await run(task.id), { status: 'ended' })
+  assert.equal(card().phase, 'delivered')
+  assert.equal(card().canFinish, undefined)
+  assert.equal(ledger.task(task.id).status, 'ended')
+  assert.equal(ledger.retention(task.id)?.due, null)
+  assert.deepEqual(ledger.worktree(id), tree)
+  assert.equal(ledger.find(id)?.status, 'complete')
+  assert.equal(f.crew.petTasks(f.store).tasks.some(item => item.taskId === task.id), false)
+  assert.equal(f.crew.roomProgress(f.store).get(room)?.attentionCount, 1)
+  await assert.rejects(run(task.id), /task_unavailable/)
+  const [failed] = service.taskLinks(room, [sibling.id])
+  assert.equal(failed.phase, 'report_failed')
+  assert.equal(failed.canFinish, true)
+  await run(sibling.id)
+  assert.equal(f.crew.roomProgress(f.store).size, 0)
+  assert.deepEqual(f.state.db.prepare('SELECT * FROM cobot_crew_outcomes').all(), [])
+  assert.deepEqual(f.store.messages(room, 20), messages)
+  assert.deepEqual(f.delivered, [])
+})
+
+test('manual finish rechecks ownership, grants, queued input and pending worktree decisions', async t => {
+  const f = deliveryFixture(t)
+  await f.delegate('pricing')
+  const [task] = f.ledger.activeTasks()
+  const [id] = f.workspace.sessionIds
+  finish(f, id, 'Ready')
+  f.memory.model = async () => { throw Error('offline') }
+  await f.report(task.id)
+  const service = cobotCrew(f.memory, f.crew, () => true, async () => {})
+  const run = (room = f.room) => service.call({ action: 'finishTask', room, taskId: task.id }, f.controller.signal)
+  const available = () => service.taskLinks(f.room, [task.id])[0]?.canFinish
+  assert.equal(available(), true)
+  await assert.rejects(run(f.input.bot.id), /task_unavailable/)
+  const group = f.store.saveGroup({ name: 'Group', members: [f.room, 'cobot'] })
+  await assert.rejects(run(group.id), /task_unavailable/)
+  f.access.writable = false
+  assert.equal(available(), undefined)
+  await assert.rejects(run(), /read_only/)
+  f.access.writable = true
+  f.access.denied = id
+  assert.equal(available(), undefined)
+  await assert.rejects(run(), /task_unavailable/)
+  f.access.denied = ''
+  const agent = f.agents.get(id)!
+  agent.status = 'running'
+  assert.equal(available(), undefined)
+  await assert.rejects(run(), /task_unavailable/)
+  agent.status = 'idle'
+  f.state.db.prepare("INSERT INTO cobot_crew_outbox(room,text,payload) VALUES(?, 'More work', '{}')").run(f.room)
+  assert.equal(available(), undefined)
+  await assert.rejects(run(), /conflict/)
+  f.state.db.prepare('DELETE FROM cobot_crew_outbox WHERE room=?').run(f.room)
+  assert.equal(available(), true)
+  f.state.db.prepare('UPDATE cobot_handoffs SET revision=revision+1 WHERE sessionId=?').run(id)
+  assert.equal(available(), undefined)
+  await assert.rejects(run(), /task_unavailable/)
+  const [report] = f.ledger.reports()
+  f.ledger.reported(report, report.revision, f.ledger.projects(task.id)[0].resultSeq!)
+  assert.equal(available(), true)
+  f.ledger.decideWorktree(f.ledger.find(id)!, { ...f.ledger.worktree(id)!, decision: 'merged' })
+  assert.equal(available(), undefined)
+  await assert.rejects(run(), /task_unavailable/)
+  assert.equal(f.ledger.task(task.id).status, 'active')
+  assert.equal(f.ledger.find(id)?.pending, 1)
 })
 
 for (const phase of ['awaiting_user', 'report_failed']) {
@@ -2434,6 +2681,40 @@ test('a failed attempt can be replaced and the coordinator can deliver from the 
   assert.equal(f.ledger.find(row.sessionId)?.status, 'failed')
 })
 
+test('a clean but divergent branch exposes the conflict to the model, sidebar and pet without merging', async t => {
+  const f = deliveryFixture(t)
+  await f.delegate('change')
+  const [task] = f.ledger.activeTasks()
+  const [id] = f.workspace.sessionIds
+  finish(f, id, 'Committed in the worktree')
+  f.memory.projects.checkoutBase = () => ({ baseBranch: f.ledger.worktree(id)!.branch, baseCommit: 'b'.repeat(40) })
+  const actions = t.mock.method(f.api, 'projectAction', async ({ op }) => op === 'treeStatus'
+    ? { state: 'changes', sourceDirty: false }
+    : { canMerge: false, reason: 'conflict', diff: 'private patch', revision: 'owner-only' })
+  let preview
+  f.memory.model = async ({ input, tools }) => {
+    preview = input.results[0].review
+    return { text: (await tools!.cobot_task.run({ action: 'await_user', reply: 'Which behaviour should win?' }))[chatReply] }
+  }
+  await f.report(task.id)
+  assert.equal(preview.reason, 'conflict')
+  const progress = () => f.crew.roomProgress(f.store).get(f.room)
+  assert.deepEqual(progress(), { taskState: 'blocked', attentionCount: 1, reviewReason: 'conflict' })
+  const pet = f.crew.petTasks(f.store).tasks[0]
+  assert.equal(pet.kind, 'attention')
+  assert.equal(pet.reviewReason, 'conflict')
+  assert.doesNotMatch(JSON.stringify([pet, preview]), /Which behaviour|private patch|owner-only/)
+  const answer = ownerTurn(f, 'Keep both options and test them')
+  const active = answer.capabilities.activeTasks[0]
+  assert.equal(active.reviewReason, 'conflict')
+  const resumed = await answer.run({ action: 'continue', ref: active.continueRef, brief: answer.request.text })
+  assert.equal(resumed.dispatched, true, resumed.error)
+  assert.deepEqual(progress(), { taskState: 'resuming' })
+  assert.equal(f.crew.petTasks(f.store).tasks[0].kind, 'working')
+  assert.deepEqual(f.workspace.sessionIds, [id])
+  assert.ok(actions.mock.calls.every(call => ['treeStatus', 'review'].includes(call.arguments[0].op)))
+})
+
 test('an owner review only exposes readiness, and a confirmed decision wakes the same task for verification', async t => {
   const f = planner(t, 'Apply the changes and verify in the original checkout')
   await f.delegate('change')
@@ -2442,8 +2723,9 @@ test('an owner review only exposes readiness, and a confirmed decision wakes the
   const tree = f.ledger.worktree(id)!
   finish(f, id, 'Committed in isolation')
   const review = t.mock.method(f.api, 'projectAction', async ({ op }) => op === 'treeStatus'
-    ? { state: 'changes', sourceDirty: false, retest: false }
-    : { canMerge: true, diff: 'private-diff', revision: 'owner-only' })
+    ? { state: 'changes', sourceDirty: true, retest: false }
+    : { canMerge: true, diff: 'private-diff', sourceDiff: 'private-local', revision: 'owner-only',
+      sourceChangeCount: 16, changeCount: 4, overlapCount: 0 })
   const next = () => f.crew.followUp(f.store, f.room, task.id)
   const inputs = []
   f.memory.model = async ({ input, tools }) => {
@@ -2460,19 +2742,31 @@ test('an owner review only exposes readiness, and a confirmed decision wakes the
   await next()!.run(f.controller.signal, () => true)
   assert.equal(inputs[0].results[0].baseBranch, 'main')
   assert.equal(inputs[0].results[0].treeState, 'changes')
+  assert.equal(inputs[0].results[0].sourceDirty, true)
+  assert.deepEqual(inputs[0].results[0].review, { confirmation: 'pending', canMerge: true, reason: undefined,
+    sourceChangeCount: 16, changeCount: 4, overlapCount: 0 })
+  assert.doesNotMatch(JSON.stringify(inputs[0]), /owner-only|private-diff|private-local/)
   assert.equal(f.crew.tasks(f.room)[0].phase, 'awaiting_user')
   const turn = ownerTurn(f, 'Please merge.')
   const { results } = await turn.run({ action: 'results' })
   assert.deepEqual(await turn.run({ action: 'review', ref: id }), { error: 'task_unavailable' })
   const request = await turn.run({ action: 'review', ref: results[0].ref })
-  assert.equal(request.confirmation, 'pending')
-  assert.doesNotMatch(JSON.stringify(request), /owner-only|private-diff/)
-  assert.deepEqual(f.crew.taskPrompt(f.store, f.bot), { id: turn.request.id, taskId: task.id, sessionId: id })
+  assert.deepEqual(request, { confirmation: 'pending', canMerge: true, reason: undefined, sourceChangeCount: 16,
+    changeCount: 4, overlapCount: 0 })
+  const text = 'Review the change and confirm the merge there. Your local edits are separate.'
+  const reply = f.store.append(f.room, f.bot.id, text, undefined, [f.workspace.path], undefined, turn.request.id)
+  turn.capabilities.linkReply(reply.id)
+  const [card] = f.crew.tasks(f.room, [task.id], f.bot)
+  assert.equal(card.phase, 'awaiting_user')
+  assert.equal(card.requestId, f.request.id)
+  assert.equal(card.replyId, reply.id)
+  assert.equal(card.question, text)
+  assert.deepEqual(f.store.supplements(f.room, f.request.id), [])
   assert.equal(review.mock.calls.some(c => c.arguments[0].op === 'merge'), false)
   assert.equal(next(), undefined)
   const row = f.ledger.find(id)!
   f.ledger.decideWorktree(row, { ...tree, decision: 'merged', mergedHead: 'b'.repeat(40) })
-  assert.equal(f.crew.taskPrompt(f.store, f.bot), undefined)
+  assert.equal(f.crew.tasks(f.room, [task.id], f.bot)[0].projects[0].worktree?.decision, 'merged')
   await next()!.run(f.controller.signal, () => true)
   assert.equal(inputs[1].results[0].decision, 'merged')
   assert.equal(f.workspace.sessionIds.length, 2)
@@ -2484,24 +2778,97 @@ test('an owner review only exposes readiness, and a confirmed decision wakes the
   assert.equal(next(), undefined)
 })
 
-test('a review request expires on new owner input and cannot survive loss of access', async t => {
+test('a blocked review stays linked across private chat pages and a restart but honors live grants', async t => {
   const f = planner(t)
   await f.delegate('first')
   const [id] = f.workspace.sessionIds
+  const [task] = f.ledger.activeTasks()
   finish(f, id, 'Ready')
-  t.mock.method(f.api, 'projectAction', async () => ({ canMerge: false, reason: 'retest' }))
-  const turn = ownerTurn(f, 'Show the changes')
-  const { results } = await turn.run({ action: 'results' })
-  const review = () => turn.run({ action: 'review', ref: results[0].ref })
-  assert.equal((await review()).reason, 'retest')
-  assert.equal(f.crew.taskPrompt(f.store, f.bot)?.sessionId, id)
+  t.mock.method(f.api, 'projectAction', async () => ({ canMerge: false, reason: 'dirtySource',
+    changeCount: 4, sourceChangeCount: 3, overlapCount: 1, revision: 'owner-only', sourceDiff: 'private' }))
+  f.memory.model = async ({ tools }) => ({
+    text: (await tools!.cobot_task.run({ action: 'await_user', reply: 'Apply it?' }))[chatReply],
+  })
+  await f.crew.followUp(f.store, f.room, task.id)!.run(f.controller.signal, () => true)
+  const request = f.store.append(f.room, 'user', 'Apply to the original branch', undefined, undefined, undefined, f.request.id)
+  const question = 'One path overlaps. How should we preserve your edit?'
+  const bot = { ...f.bot, model: { provider: 'offline', model: 'test' } }
+  const turn = crewTools(f.memory, f.store, { bot, room: f.room, direct: true, projects: f.crew,
+    request: { ...request, taskId: task.id }, signal: f.controller.signal, validate() {}, report: async () => {},
+    access: { enabled: () => [], origins: () => [] } as any, automations: {} as any })
+  assert.equal(turn.activeTasks[0].question, 'Apply it?')
+  const run = turn.tools.cobot_task.run
+  const { results } = await run({ action: 'results' })
+  const review = () => run({ action: 'review', ref: results[0].ref })
+  await crewReply(f.store, {
+    room: f.room, members: [bot], targets: [bot.id], signal: f.controller.signal, check() {}, draft() {},
+    taskStatus: () => 'complete', capabilities: () => turn, model: async () => {
+      assert.deepEqual(await review(), { canMerge: false, confirmation: 'blocked', reason: 'dirtySource',
+        changeCount: 4, sourceChangeCount: 3, overlapCount: 1 })
+      return { text: question }
+    },
+  }, request)
+  const later = f.store.append(f.room, 'user', 'Unrelated question')
+  Object.assign(f.memory, { pipeline: { jobs: new Jobs(f.state) } })
+  const projectsAfterRestart = crewProjects(f.memory, f.ledger, f.api, async () => f.owner, () => true, assert.fail)
+  const service = cobotCrew(f.memory, projectsAfterRestart, () => true, async () => {})
+  service.sidebar()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(service.sidebar().recent[0].taskState, 'blocked')
+  const page = async () => service.call({ action: 'chat', room: f.room, limit: 1, before: later.id }, f.controller.signal)
+  const { tasks: [card], messages: [reply] } = await page()
+  assert.equal(card.reviewReason, 'dirtySource')
+  assert.equal(card.question, question)
+  assert.equal(card.replyId, reply.id)
+  assert.equal(card.requestId, f.request.id)
+  assert.equal(reply.referenceTaskId, task.id)
+  assert.equal(reply.referenceSessionId, id)
+  assert.equal(reply.replyTo, request.id)
+  assert.deepEqual(f.store.supplements(f.room, f.request.id), [])
+  assert.equal(ownerTurn(f, 'Yes').capabilities.activeTasks[0].question, question)
   f.store.setWorkspaces(f.room, [], ['demo'])
-  assert.equal(f.crew.taskPrompt(f.store, f.bot), undefined)
+  const hidden = await page()
+  assert.deepEqual(hidden.tasks, [])
+  assert.equal(service.sidebar().recent[0].reviewReason, undefined)
+  assert.equal(hidden.messages[0].referenceTaskId, undefined)
+  assert.equal(hidden.messages[0].referenceSessionId, undefined)
   assert.deepEqual(await review(), { error: 'task_unavailable' })
-  f.store.setWorkspaces(f.room, ['demo'], ['demo'])
-  assert.equal((await review()).confirmation, 'pending')
-  ownerTurn(f, 'Another request')
-  assert.equal(f.crew.taskPrompt(f.store, f.bot), undefined)
+  assert.deepEqual(ownerTurn(f, 'Yes').capabilities.activeTasks, [])
+})
+
+test('an older quoted review supersedes the first question without adopting later status replies', async t => {
+  const f = planner(t)
+  await f.delegate('first')
+  const [task] = f.ledger.activeTasks()
+  finish(f, f.workspace.sessionIds[0], 'Ready')
+  f.memory.model = async ({ tools }) => ({
+    text: (await tools!.cobot_task.run({ action: 'await_user', reply: 'Apply it?' }))[chatReply],
+  })
+  await f.crew.followUp(f.store, f.room, task.id)!.run(f.controller.signal, () => true)
+  const original = f.store.messages(f.room, 1)[0]
+  Object.assign(f.memory, { pipeline: { jobs: new Jobs(f.state) } })
+  const service = cobotCrew(f.memory, f.crew, () => true, async () => {})
+  const quoted = (action: string, state: string, text: string) => {
+    const user = f.store.append(f.room, 'user', action, undefined, undefined, undefined, f.request.id)
+    f.state.db.prepare('INSERT INTO cobot_crew_steps VALUES (?,?)')
+      .run(user.id, JSON.stringify([{ name: 'cobot_task', action, state }]))
+    return f.store.append(f.room, f.bot.id, text, undefined, [f.workspace.path], undefined, user.id)
+  }
+  const review = quoted('review', 'done', 'Evidence. '.repeat(150) + 'password=private-value\nInspect the overlap?')
+  quoted('results', 'done', 'Still open.')
+  quoted('review', 'failed', 'Review unavailable.')
+  const page = await service.call({ action: 'chat', room: f.room }, f.controller.signal)
+  assert.equal(page.tasks[0].replyId, review.id)
+  const { question } = page.tasks[0]
+  assert.ok(question.length <= 960)
+  assert.match(question, /password=\[REDACTED\]\nInspect the overlap\?$/)
+  const answer = ownerTurn(f, '可以')
+  assert.equal(answer.capabilities.activeTasks[0].question, question)
+  assert.equal(page.messages.find(m => m.id === review.id).referenceTaskId, task.id)
+  assert.equal(page.messages.at(-1).referenceTaskId, undefined)
+  assert.equal(f.state.get('cobotCrewReply:' + task.id, 0), original.id)
+  assert.deepEqual(await answer.add(), { supplemented: true })
+  assert.equal(f.crew.tasks(f.room, [task.id], f.bot)[0].replyId, review.id)
 })
 
 test('a direct assignment can expand to a conditional workspace only after the first receipt, on the same task', async t => {

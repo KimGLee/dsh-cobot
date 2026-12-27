@@ -37,7 +37,7 @@ export function loadMemoryClient(dictionaries, styles, createHub, createChat, cr
       if (error?.code === 'task_unavailable') return t('center.unavailable')
       if (error?.code === 'workspace_unavailable') return t('error.project_unavailable')
       const specific = ['invalid_input', 'model_unavailable', 'read_only', 'project_unavailable', 'file_unavailable', 'draft_unavailable',
-        'task_in_progress', 'already_delegated',
+        'task_in_progress', 'already_delegated', 'handoff_empty', 'handoff_workspace', 'handoff_unavailable', 'assignment_too_long',
         'image_limit', 'image_invalid', 'image_unavailable', 'unsupported_reasoning_effort',
         'team_unavailable', 'worktree_requires_git_root', 'worktree_not_sent', 'worktree_unavailable', 'worktree_branch_managed',
         'review_changed', 'review_unavailable', 'clean_unavailable', 'worktree_branch_changed',
@@ -241,7 +241,13 @@ export function loadMemoryClient(dictionaries, styles, createHub, createChat, cr
         return value
       } })
     }
-    const openCrew = (page, room) => navigate({ page, room })
+    function openCrew(page, room, target) {
+      navigate({ page: room === 'cobot' ? undefined : page, room, takeTask() {
+        const value = target
+        target = undefined
+        return value
+      } })
+    }
     function openHub(tab, destination, back) {
       // The native sidebar opens the default page. Shortcuts also remember
       // their caller, including null, which returns to the current conversation.
@@ -250,7 +256,7 @@ export function loadMemoryClient(dictionaries, styles, createHub, createChat, cr
       layout.selectPanel(hubPanel)
     }
     const mobile = 'dshDesktop' in window && createMobile?.({ ...ui, call, openHub, relayURL })
-    const crew = createCrew({ ...ui, avatars, call, openCrew, openCoBot, openHub, createCrewForms, crewTargets, comicPortraits,
+    const crew = createCrew({ ...ui, mobile, avatars, call, openCrew, openCoBot, openHub, createCrewForms, crewTargets, comicPortraits,
       createMentions, hasFileMention, createComposerMenus, explain })
     const Automations = createAutomations({ ...ui, icon: crew.icon, explain })
     const Hub = createHub({ ...ui, mobile, avatars, createLibrary, createUsage, createActivity, createDashboard, createSkills, call, openCoBot,
@@ -261,8 +267,8 @@ export function loadMemoryClient(dictionaries, styles, createHub, createChat, cr
     const openSkills = target => openHub('skills', target)
     const Receipt = createReceipts({ ...ui, call, openLibrary, openSkills, openCoBot })
     const assignmentLookup = registerAssignments({ ...ui, call, avatars, icon: crew.icon })
-    const Chat = createChat({ ...ui, avatars, Receipt, openHub, call, createMentions, hasFileMention, createComposer, createComposerMenus, createTimeline, crewIcon: crew.icon,
-      parseReviewDiff, createTaskCenter, openCrew, Automations, Connectors: crew.Connectors })
+    const Chat = createChat({ ...ui, mobile, avatars, Receipt, openHub, call, createMentions, hasFileMention, createComposer, createComposerMenus, createTimeline, crewIcon: crew.icon,
+      parseReviewDiff, createTaskCenter, openCrew, Automations, Overview: crew.Overview, useSidebar: crew.useSidebar })
     function Assistant(props) {
       const destination = useRoute()
       return destination.page
@@ -364,13 +370,12 @@ export function loadMemoryClient(dictionaries, styles, createHub, createChat, cr
           '+' + (shown > 0 && shown < total ? total - shown : total)))
     }
 
-    function recentRoom({ room, group, bots, at, text, imageCount, author, running, pinned = false, tags, attentionCount, inGroup },
-      selected, pin, busy, filter, readOnly, choose) {
+    function recentRoom(entry, selected, pin, busy, filter, readOnly, choose) {
+      const { room, group, bots, at, text, imageCount, author, running, pinned = false, tags, attentionCount, inGroup } = entry
       const title = group?.name || bots[0].name
       const labels = !group && tags?.join(' · ')
-      const summary = attentionCount ? t('center.attentionCount', { count: attentionCount }) :
-        running && selected !== room ? t('crew.replying') : (author ? author + ' · ' : '') +
-        (sidebarSummary(text) || (imageCount ? '[' + t('crew.image') + ']' : ''))
+      const summary = crew.taskPreview(entry) || (running && selected !== room ? t('crew.replying') :
+        (author ? author + ' · ' : '') + (sidebarSummary(text) || (imageCount ? '[' + t('crew.image') + ']' : '')))
       const action = t(pinned ? 'crew.unpin' : 'crew.pin')
       return h('div', { className: 'mb-launch-room', key: room, 'data-pinned': pinned, 'data-bot-actions': !group || undefined },
         h('button', { type: 'button', 'data-memory': 'crew-launch', 'data-room': room,
@@ -542,7 +547,6 @@ export function loadMemoryClient(dictionaries, styles, createHub, createChat, cr
           h('span', { role: 'status', 'aria-label': t('unread', { name: data.nickname || 'CoBot' }) }))
       return h('div', { className: 'mb-launch', 'data-wide': wide },
         hide, h('div', null, children),
-        mobile && h(mobile.Sidebar, { wide }),
         wide && h('div', { className: 'mb mb-launch-label' }, rooms ?
           h('button', { type: 'button', 'aria-expanded': show, onClick: () => fold(!collapsed) },
             h('span', null, t('assistantGroup')), h('span', null, '· ' + rooms.count), crew.icon('right', 13)) : t('assistantGroup'),
@@ -563,9 +567,47 @@ export function loadMemoryClient(dictionaries, styles, createHub, createChat, cr
         wide && target && h(crew.RoomAction, { key: target.id, target, close: () => choose(), removed }))
     }
 
+    // The native header menu owns the session ID. Opening the menu alone
+    // must not read the conversation or trigger a model request.
+    ctx.inject(['contextMenus'], host => {
+      const menus = host.contextMenus
+      const key = section + '.handoff'
+      const pending = new Set()
+      async function handoff(sessionId) {
+        if (pending.has(sessionId)) return
+        pending.add(sessionId)
+        try {
+          menus.notify(t('handoff.pending'))
+          const { taskId } = await call('cobot', { op: 'handoff', sessionId })
+          changes.dispatchEvent(new CustomEvent('refresh', { detail: 'cobot' }))
+          menus.notify(t('handoff.saved'), true, {
+            label: t('crew.viewTask'), failureLabel: t('center.unavailable'),
+            run: () => openCrew('chat', 'cobot', taskId),
+          })
+        } catch (error) {
+          menus.notify(explain(error))
+        } finally {
+          pending.delete(sessionId)
+        }
+      }
+      host.slots.inject('contextMenu.icon', () => host.slots.register({
+        name: 'contextMenu.icon', key,
+      }, () => crew.icon('tasks', 16)))
+      host.effect(() => menus.register({
+        id: key, target: 'sessionHeader', order: 300, observe: () => [ctx.locale],
+        resolve: ({ sessionId }) => [{
+          id: 'handoff', label: t(pending.has(sessionId) ? 'handoff.pending' : 'handoff.label'), icon: { key },
+          separatorBefore: true, disabled: pending.has(sessionId), run: () => handoff(sessionId),
+        }],
+      }))
+    })
+
     ctx.inject(['layout'], host => {
       layout = host.layout
-      host.effect(() => avatars.connectPet(openCoBot, refresh, openHub))
+      host.effect(() => avatars.connectPet(openCoBot, refresh, openHub, openCrew))
+      if (mobile) host.slots.inject('shell.overlay', () => host.slots.register({
+        name: 'shell.overlay', id: section + '/mobile-status', locale: section,
+      }, mobile.Monitor))
       host.slots.inject('main', () => host.slots.register({ name: 'main', key: panel, locale: section }, Assistant))
       host.slots.inject('main', () => host.slots.register({ name: 'main', key: hubPanel, locale: section }, Hub))
       host.slots.inject('sidebar.panellist', () => host.slots.register({

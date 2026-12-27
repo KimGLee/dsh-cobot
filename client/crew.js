@@ -1,4 +1,4 @@
-export function createCrew({ ctx, React, h, t, date, Markdown, createReplyText, Problem, useView, useAction, call, avatars, createComposerMenus,
+export function createCrew({ ctx, React, h, t, date, mobile, Markdown, createReplyText, Problem, useView, useAction, call, avatars, createComposerMenus,
   openCrew, openCoBot, openHub, createCrewForms, crewTargets, createMentions, hasFileMention, explain, comicPortraits = {} }) {
   const { useState, useRef, useLayoutEffect } = React
   const { reveal, ReplyText } = createReplyText({ React, h, Markdown })
@@ -127,7 +127,7 @@ export function createCrew({ ctx, React, h, t, date, Markdown, createReplyText, 
   }
 
   const { Modal, Dialog, Access, Editor, BotNote } = createCrewForms({ RoomMemory, React, h, t, label, Face, Problem, useView, useAction, request, enter,
-    openHub, openCoBot, openCrew, tool, icon,
+    openHub, openCoBot, openCrew, tool, icon, MainWorkspaces,
     portraitIds: [1, 2, 3, 4, 5, ...Object.keys(comicPortraits).map(Number)] })
   function ActionMenu({ title, menuLabel = title, glyph, control, items, choose, room }) {
     const id = React.useId()
@@ -201,6 +201,12 @@ export function createCrew({ ctx, React, h, t, date, Markdown, createReplyText, 
     return h('header', { className: 'mb-crew-head' }, tool('back', 'back', t('back'), back),
       h('h2', { dir: 'auto' }, title), children)
   }
+  const reviewHint = reason => t('worktree.' + (reason === 'wrongBranch' ? 'state.wrongBranch' : reason))
+  function taskPreview({ taskState, attentionCount, reviewReason } = {}) {
+    if (!taskState || attentionCount > 1) return attentionCount && t('center.attentionCount', { count: attentionCount })
+    if (taskState === 'blocked' && reviewReason) return label('task.blocked') + ' · ' + reviewHint(reviewReason)
+    return taskState === 'running' ? t('running') : label('task.' + taskState)
+  }
   function Directory({ data, focusSearch }) {
     const [creating, create] = useState()
     const [query, search] = useState('')
@@ -225,8 +231,8 @@ export function createCrew({ ctx, React, h, t, date, Markdown, createReplyText, 
               h('span', { className: 'mb-crew-room-name' }, h('span', { dir: 'auto' }, room.name),
                 tags && h('small', { title: tags, dir: 'auto' }, tags)),
               h('small', { dir: 'auto', 'data-attention': !!latest?.attentionCount || undefined },
-                latest?.attentionCount ? t('center.attentionCount', { count: latest.attentionCount }) :
-                latest?.text || (latest?.imageCount ? '[' + label('image') + ']' : group ? room.goal || label('count', { count: room.members.length })
+                taskPreview(latest) || latest?.text ||
+                (latest?.imageCount ? '[' + label('image') + ']' : group ? room.goal || label('count', { count: room.members.length })
                 : room.id === 'cobot' ? label('primary') : room.role || room.instructions))),
             !!latest?.at && h('time', { title: date(latest.at) }, shortDate(latest.at)), icon('right', 15))
         }),
@@ -280,6 +286,19 @@ export function createCrew({ ctx, React, h, t, date, Markdown, createReplyText, 
         expanded ? label('showLess') : label('moreItems', { count: items.length - 3 }), icon('right', 13)))
   }
 
+  function PetAlerts({ bot, readOnly }) {
+    const { run, busy, error } = useAction('cobot')
+    const title = label('petAlerts')
+    return h('section', null,
+      h('label', { className: 'mb-switch-row' },
+        h('span', null, title),
+        h('input', { type: 'checkbox', role: 'switch', 'aria-label': title, 'data-memory': 'crew-petAlerts',
+          name: 'petAlerts', checked: !bot.petMuted, disabled: busy || readOnly,
+          onChange: e => run('cobot', { op: 'crew', action: 'petAlerts', room: bot.id, enabled: e.target.checked }) })),
+      h('small', null, label('petAlertsHint')),
+      error && h('small', { role: 'alert' }, explain(error)))
+  }
+
   function RoomMemory({ room, value, readOnly }) {
     const { run, busy, error } = useAction('cobot')
     const title = label('autoMemory')
@@ -317,25 +336,40 @@ export function createCrew({ ctx, React, h, t, date, Markdown, createReplyText, 
 
   function Overview({ room, data, settings, close, overview, Automations, open, toggle, hidden }) {
     const region = React.useId()
+    const [editing, edit] = useState(false)
+    const trigger = useRef(null)
+    useLayoutEffect(() => {
+      if (!editing && trigger.current) {
+        trigger.current.focus({ preventScroll: true })
+        trigger.current = null
+      }
+    }, [editing])
+    function configure(event) {
+      trigger.current = event?.currentTarget
+      edit(true)
+    }
+    const main = room.id === 'cobot'
+    const title = main ? t('assistantSettings') : label('botInfo')
     return h('aside', { className: 'mb-crew-info mb-crew-overview', hidden, 'aria-label': label('overview') },
-      h('div', { className: 'mb-crew-line mb-profile-bar' },
+      h('div', { className: 'mb-crew-line mb-profile-bar', hidden: editing },
         h('button', { type: 'button', 'data-memory': 'crew-identity', className: 'mb-crew-identity',
-          'aria-label': label('botInfo') + ' · ' + room.name, title: label('botInfo'), onClick: settings },
+          'aria-label': title + ' · ' + room.name, title, onClick: settings },
           h(Face, { bot: room, size: 36 }),
           h('span', null, h('strong', { dir: 'auto' }, room.name),
             room.role && h('small', { dir: 'auto', title: room.role }, room.role))),
-        tool('settings', 'settings', label('botInfo'), settings),
+        tool('settings', 'settings', title, settings, main && { 'data-memory': 'chat-settings' }),
         tool('close', 'close', t('log.close'), close)),
-      h('div', { className: 'mb-overview-body' }, overview?.all,
+      h('div', { className: 'mb-overview-body', hidden: editing }, overview?.all,
         h('section', { className: 'mb-capabilities' },
           h('button', { type: 'button', className: 'mb-overview-label', 'data-memory': 'crew-capabilities', 'aria-expanded': !open.folded,
             'aria-controls': region, onClick: () => toggle('folded') },
             icon('controls'), label('capabilities'), icon('down', 15)),
           h('div', { id: region, hidden: !!open.folded },
-            h(AccessState.Provider, { value: { open, toggle, visible: !hidden && !open.folded } },
+            h(AccessState.Provider, { value: { open, toggle, visible: !hidden && !editing && !open.folded } },
               h(Access, { room, data, Section }),
               h(Automations.Inline, { owner: room.id, name: room.name, readOnly: data.readOnly, Section })))),
-        overview?.tree))
+        overview?.tree(configure)),
+      editing && overview?.policy(() => edit(false)))
   }
 
   function SettingsTabs({ id, memory, select, changed }) {
@@ -411,6 +445,7 @@ export function createCrew({ ctx, React, h, t, date, Markdown, createReplyText, 
             () => edit({ kind: 'note' }), { 'aria-haspopup': 'dialog' })),
           note?.text ? h(ProfileText, { text: note.text, kind: 'note' }) : h('small', null, label('noNote')),
           data.autoMemory && h(RoomMemory, { room: room.id, value: data.autoMemory, readOnly })),
+        !group && h(PetAlerts, { bot: room, readOnly }),
         !group && (!readOnly || !!related.length) && h('section', null,
           heading(label('groups'), related.length, !readOnly &&
             tool('newgroup', 'plus', label('newgroup'), () => edit({ kind: 'newgroup', include: room.id }),
@@ -498,9 +533,14 @@ export function createCrew({ ctx, React, h, t, date, Markdown, createReplyText, 
     step.action === 'list' && step.detail?.scope === 'workspaces' ? label('listWorkspaces') :
     t('chatProgress.' + (step.action ? 'task.' + step.action : 'tool.' + step.name))
 
-  function taskProgress({ projects, phase }) {
-    if (['cancelled', 'stopping'].includes(phase)) return t(phase)
-    if (needsReply(phase) || ['summarizing', 'integrating', 'dispatching'].includes(phase)) return label('phase.' + phase)
+  const mergeBlocked = task => task.phase === 'awaiting_user' && !!task.reviewReason
+  const hasQuestion = task => task.phase === 'awaiting_user' && !task.reviewReason && !!task.question
+  function taskProgress(task) {
+    const { projects, phase } = task
+    if (mergeBlocked(task)) return label('task.blocked')
+    if (task.resuming) return label('task.resuming')
+    if (phase === 'cancelled') return t(phase)
+    if (needsReply(phase) || ['summarizing', 'integrating', 'dispatching', 'stopping'].includes(phase)) return label('phase.' + phase)
     const count = projects.length
     const done = projects.filter(p => p.status === 'complete').length
     if (projects.some(p => p.status === 'failed')) return t('failed')
@@ -518,7 +558,7 @@ export function createCrew({ ctx, React, h, t, date, Markdown, createReplyText, 
     if (!task) return h('button', { type: 'button', className: 'mb-crew-task', disabled: true }, t('center.unavailable'))
     const retry = !data.readOnly && task.canRetryReport
     const canReference = !data.readOnly && reference && task.canReference
-    const { question } = task
+    const question = hasQuestion(task)
     return h(React.Fragment, null,
       h('div', { className: 'mb-crew-task-actions' },
         status,
@@ -558,7 +598,9 @@ export function createCrew({ ctx, React, h, t, date, Markdown, createReplyText, 
         task.phase === 'executing' && (task.replyId === latest.id ||
           !task.replyId && task.requestId && latest.replyTo === task.requestId && latest.sender !== 'user'))) return null
     let status
-    if (waiting) {
+    if (current.length === 1 && (mergeBlocked(first.task) || first.task.resuming)) {
+      status = taskProgress(first.task)
+    } else if (waiting) {
       status = summary
     } else if (current.length === 1 && active(first.task) && first.task.phase !== 'executing') {
       status = label('phase.' + first.task.phase)
@@ -688,14 +730,15 @@ export function createCrew({ ctx, React, h, t, date, Markdown, createReplyText, 
     }
     const single = task.projects.length === 1 && task.projects[0]
     const runningTool = usingTool || single?.steps?.at(-1)?.state === 'running'
-    const status = !prompt && !(phase === 'executing' && runningTool) &&
+    const status = !prompt && !(phase === 'executing' && runningTool && !task.resuming) &&
       h('span', { className: 'mb-crew-phase', role: 'status' },
-        icon(waiting ? 'clock' : 'running', 15), phase === 'executing' ? taskProgress(task) : label('phase.' + phase),
+        icon(waiting ? 'clock' : 'running', 15), taskProgress(task),
         phase === 'waiting' && single && h('small', null, t(single.status)))
     return h('section', { className: 'mb-crew-execution', 'data-task-id': id, 'data-phase': phase,
       'data-prompt': prompt || undefined, 'data-waiting': waiting || undefined },
       detached && h(Steps, { steps: task.steps }),
       h(ProjectSteps, { task, room }),
+      mergeBlocked(task) && h('small', null, reviewHint(task.reviewReason)),
       h(TaskLink, { room, task, showTasks, data, reference, answering, status },
         cancellable && !confirm && h('button', { type: 'button', className: 'mb-crew-stop',
           'data-memory': 'crew-cancel-task', 'aria-label': t('cancelTask'), title: t('cancelTask'),
@@ -710,7 +753,7 @@ export function createCrew({ ctx, React, h, t, date, Markdown, createReplyText, 
   }
 
   function Message({ message, data, task, link, edit, render, showTasks, follow, pending, continuation, before, steps, usingTool,
-    room, protectedRequest, reference, quote, answering }) {
+    room, protectedRequest, reference, quote, answering, reviewLinks }) {
     const { id, sender, at, text } = message
     const mine = sender === 'user'
     const bot = !mine && find(data.bots, sender)
@@ -737,13 +780,14 @@ export function createCrew({ ctx, React, h, t, date, Markdown, createReplyText, 
           text && (mine || sender === 'reminder' ? h('div', { className: 'mb-plain', dir: 'auto' }, text) :
             message.reveal ? h(ReplyText, { text, render, running: !id, timing: message.reveal, follow, replyFiles: message.replyFiles }) :
             h(Body, { text, render, running: !id, replyFiles: message.replyFiles })),
+          id && sender === room && link && task && reviewLinks?.(task, message.referenceSessionId),
           !mine && h(Steps, { steps }),
           !usingTool && (pending || !id && (!text || data.progress?.name)) && (!working || data.progress?.name) &&
             h(Progress, { progress: data.progress, linked: link, privateRoom: !!reference }))),
       mine && h(Steps, { steps }),
       working ? h(Execution, { key: task.id, room, task, data, showTasks, reference, answering,
         usingTool: steps?.at(-1)?.state === 'running' || before?.at(-1)?.state === 'running',
-        prompt: task.phase === 'awaiting_user' && !!task.question && questionRow(message, task, room) }) :
+        prompt: hasQuestion(task) && questionRow(message, task, room) }) :
         link && h(React.Fragment, null, reference && h(ProjectSteps, { task, room }),
           h(TaskLink, { room, task, data, showTasks, reference })),
       !!id && !working && !data.readOnly && h('div', { className: 'mb-crew-controls' },
@@ -777,13 +821,13 @@ export function createCrew({ ctx, React, h, t, date, Markdown, createReplyText, 
   function sameQuestion(task, target, room) {
     return !!task && !!task.id && task.id === target.id && (!task.room || task.room === room) && task.canReference &&
       Number.isSafeInteger(task.requestId) && task.requestId > 0 && Number.isSafeInteger(task.replyId) && task.replyId > task.requestId &&
-      task.phase === 'awaiting_user' && !!task.question && task.requestId === target.requestId &&
+      hasQuestion(task) && task.requestId === target.requestId &&
       task.replyId === target.replyId
   }
   const questionRow = (message, task, room) => message.room === room && message.sender === room &&
-    message.id === task.replyId && message.replyTo === task.requestId
+    message.id === task.replyId && (message.replyTo === task.requestId || message.referenceTaskId === task.id)
 
-  function History({ room, page, data, edit, render, showTasks, jump, locate, follow, live, reference, quote, question, shown }) {
+  function History({ room, page, data, edit, render, showTasks, jump, locate, follow, live, reference, quote, question, shown, reviewLinks }) {
     const [expand, show] = useState(false)
     const first = page.messages[0]
     const earlier = jump && !jump.failed && first && Number(jump.origin) < Number(first.id)
@@ -864,7 +908,7 @@ export function createCrew({ ctx, React, h, t, date, Markdown, createReplyText, 
     }
     function row(message, prev) {
       const origin = message === live ? requestId : message.replyTo
-      return h(Message, { key: message.id || 'live', room, message, data, render, edit, follow, showTasks, reference, quote,
+      return h(Message, { key: message.id || 'live', room, message, data, render, edit, follow, showTasks, reference, quote, reviewLinks,
         answering: !!question && questionRow(message, question, room),
         continuation: !!origin && message.sender === room && prev?.sender === room && prev.replyTo === origin,
         pending: message === pending, before: before.get(message), steps: after.get(message), usingTool,
@@ -875,7 +919,7 @@ export function createCrew({ ctx, React, h, t, date, Markdown, createReplyText, 
       page.more && first && (!expand ?
         h('button', { type: 'button', className: 'mb-crew-link', onClick: () => show(true) }, label('older')) :
         previous.error ? h(Problem, { error: previous.error }) : !previous.data ? t('loading') :
-          h(History, { room, page: previous.data, data, edit, render, showTasks, reference, quote, question,
+          h(History, { room, page: previous.data, data, edit, render, showTasks, reference, quote, question, reviewLinks,
             jump: earlier && jump, locate, shown: displayed })),
       detached.map(task => h(Execution, { key: task.id, room, task, data, showTasks, reference, detached: true })),
       messages.map((message, i) => row(message, messages[i - 1])),
@@ -1031,35 +1075,39 @@ export function createCrew({ ctx, React, h, t, date, Markdown, createReplyText, 
               'aria-label': t('send') }, icon('up', 20))))))
   }
 
-  // The hub already follows settings. Chat only needs that subscription
-  // while this dialog is open. A main-assistant grant changes one path at a
-  // time and must never write another bot's workspaceIds.
-  function MainWorkspaces({ settings, readOnly }) {
-    const { data, error } = useView(settings ? null : 'settings', {}, 15000)
+  // The hub already follows settings. The overview only polls while expanded.
+  // Main-assistant grants change one path immediately, independently of bots.
+  function MainWorkspaces({ settings, readOnly, Section }) {
+    const [expanded, onExpand] = useState(!Section)
+    const { data, error } = useView(settings ? null : 'settings', {}, expanded ? 15000 : 0)
     const { busy, error: failed, run } = useAction()
     const current = settings || data
-    if (!current) return error ? h(Problem, { error }) : h('small', { role: 'status' }, t('loading'))
-    const spaces = current.workspaces
+    const spaces = current?.workspaces || []
     const count = spaces.filter(w => w.path && w.granted).length
-    const locked = readOnly || current.readOnly || !current.cobotEnabled || busy
-    return h('section', { className: 'mb-main-workspaces', 'aria-label': label('workspaces'), 'aria-busy': busy },
-      h('h3', null, label('workspaces'), h('small', null, label(count ? 'grantCount' : 'noAccess', { count }))),
-      h('p', null, t('accessHint')),
+    const locked = readOnly || current?.readOnly || !current?.cobotEnabled || busy
+    const title = label('workspaces')
+    const summary = current ? label(count ? 'grantCount' : 'noAccess', { count }) : error ? '' : t('loading')
+    function grant({ id, title, path, granted }) {
+      const disabled = !!(locked || !path)
+      const name = title || path || id
+      return h('label', { key: id, 'data-workspace': id, className: 'mb-switch-row', title: path },
+        icon('folder', 17),
+        h('span', { dir: 'auto' }, name, !path ? h('small', null, t('prefs.unavailable')) :
+          title && h('small', { dir: 'auto' }, path)),
+        h('input', { type: 'checkbox', role: 'switch', 'data-memory': 'workspace-grant',
+          'aria-label': [t('access'), name, title && path].filter(Boolean).join(' · '),
+          disabled, checked: !!(path && granted), onChange: e => !disabled && run('configure', {
+            setting: 'workspace', workspaceId: id, path, value: e.target.checked,
+          }) }))
+    }
+    const content = current ? h(React.Fragment, null,
+      h(Section ? 'small' : 'p', null, t('accessHint')),
       h(Problem, { error: failed }),
-      !spaces.length ? h('small', null, t('noWorkspaces')) :
-        h('div', { className: 'mb-main-grants' }, spaces.map(({ id, title, path, granted }) => {
-          const disabled = !!(locked || !path)
-          const name = title || path || id
-          return h('label', { key: id, 'data-workspace': id, className: 'mb-switch-row', title: path },
-            icon('folder', 17),
-            h('span', { dir: 'auto' }, name, !path ? h('small', null, t('prefs.unavailable')) :
-              title && h('small', { dir: 'auto' }, path)),
-            h('input', { type: 'checkbox', role: 'switch', 'data-memory': 'workspace-grant',
-              'aria-label': [t('access'), name, title && path].filter(Boolean).join(' · '),
-              disabled, checked: !!(path && granted), onChange: e => !disabled && run('configure', {
-                setting: 'workspace', workspaceId: id, path, value: e.target.checked,
-              }) }))
-        })))
+      spaces.length ? h('div', { className: 'mb-main-grants' }, spaces.map(grant)) : h('small', null, t('noWorkspaces'))) :
+      error ? h(Problem, { error }) : h('small', { role: 'status' }, t('loading'))
+    if (Section) return h(Section, { id: 'workspaces', icon: 'folder', title, summary, onExpand }, content)
+    return h('section', { className: 'mb-main-workspaces', 'aria-label': title, 'aria-busy': busy },
+      h('h3', null, title, h('small', null, summary)), content)
   }
 
   function AccessDialog({ room, title, name, busy, close, children }) {
@@ -1171,7 +1219,37 @@ export function createCrew({ ctx, React, h, t, date, Markdown, createReplyText, 
       t('connectors.manage'), icon('right', 15)))
   }
 
-  function Chat({ room, data, render, Automations, useRoomTasks }) {
+  // Wide chats remember a collapsed overview per assistant. In a narrow
+  // chat the overview replaces the thread only until the user returns.
+  function useSidebar(id, group, thread, follow) {
+    const shell = useRef(null)
+    const [sidebar, toggle] = useState()
+    const [wide, resize] = useState(false)
+    const [hidden, hide] = useState(folded.has(id))
+    const [open, setOpen] = useState({})
+    const toggleRow = key => setOpen(current => ({ ...current, [key]: !current[key] }))
+    const visible = group ? sidebar ?? wide : wide ? !hidden : !!sidebar
+    function setVisible(value) {
+      if (group || !wide) return toggle(value)
+      if (value) folded.delete(id)
+      else folded.add(id)
+      hide(!value)
+    }
+    useLayoutEffect(() => {
+      const observer = new ResizeObserver(() => {
+        const desktop = shell.current.clientWidth >= 744
+        resize(desktop)
+        if (!group && desktop) toggle(false)
+        follow()
+      })
+      observer.observe(shell.current)
+      observer.observe(thread.current)
+      return () => observer.disconnect()
+    }, [])
+    return { shell, wide, visible, setVisible, open, setOpen, toggleRow }
+  }
+
+  function Chat({ room, data, render, Automations, useRoomTasks, takeTask }) {
     const field = useRef(null)
     const [draft, setDraft] = useState(drafts.get(room.id) || { text: '', files: [], images: [] })
     function write(text, files = draft.files, images = draft.images, reference = draft.reference) {
@@ -1182,10 +1260,8 @@ export function createCrew({ ctx, React, h, t, date, Markdown, createReplyText, 
     }
     const [modal, setModal] = useState()
     const [tasks, showTasks] = useState()
+    const [taskVisit, visit] = useState(0)
     const [jump, seek] = useState()
-    const [sidebar, toggle] = useState()
-    const [wide, resize] = useState(false)
-    const [hidden, hide] = useState(folded.has(room.id))
     const [settings, configure] = useState(false)
     // Chat is keyed by room. Keep an unsaved note here while the user visits the overview.
     const [noteDraft, setNoteDraft] = useState()
@@ -1193,14 +1269,12 @@ export function createCrew({ ctx, React, h, t, date, Markdown, createReplyText, 
     const selectTask = id => jumpToTask(id && { id })
     const [away, setAway] = useState(false)
     const thread = useRef(null)
-    const shell = useRef(null)
     const sticky = useRef(true)
     const group = !!room.members
     const members = group ? room.members.map(id => find(data.bots, id)).filter(Boolean) : [room]
-    const details = !tasks && (group ? sidebar ?? wide : wide ? !hidden : !!sidebar)
+    const { shell, wide, visible, setVisible, open, setOpen, toggleRow } = useSidebar(room.id, group, thread, follow)
+    const details = !tasks && visible
     const focusPanel = useRef(false)
-    const [open, setOpen] = useState({})
-    const toggleRow = key => setOpen(current => ({ ...current, [key]: !current[key] }))
     function edit(target) {
       if (target?.kind !== 'automations' || group) return setModal(target)
       backToOverview()
@@ -1219,12 +1293,7 @@ export function createCrew({ ctx, React, h, t, date, Markdown, createReplyText, 
     function setDetails(open) {
       focusPanel.current = true
       configure(false)
-      if (group || !wide) toggle(open)
-      else {
-        if (open) folded.delete(room.id)
-        else folded.add(room.id)
-        hide(!open)
-      }
+      setVisible(open)
     }
     function showTask(id, working) {
       if (group || !working) return showTasks(id)
@@ -1234,8 +1303,22 @@ export function createCrew({ ctx, React, h, t, date, Markdown, createReplyText, 
     }
     function returnToChat() {
       showTasks()
-      if (!wide) toggle(false)
+      if (!wide) setVisible(false)
     }
+    // The owner's overview links to a message (also for archived tasks).
+    // A pet alert links to a task in this room's own task center instead.
+    useLayoutEffect(() => {
+      const target = takeTask?.()
+      if (target?.origin) {
+        returnToChat()
+        seek({ id: target.id, origin: target.origin })
+      } else if (target) {
+        seek()
+        // The panel may have gone back to its list since a prior alert for this task.
+        visit(value => value + 1)
+        showTasks(target)
+      }
+    }, [takeTask])
     function currentQuestion(target) {
       if (!target?.replyId || data.readOnly) return
       const task = model.byId.get(target.id)?.task
@@ -1272,7 +1355,7 @@ export function createCrew({ ctx, React, h, t, date, Markdown, createReplyText, 
       node?.focus({ preventScroll: true })
       if (target === 'automations') node?.parentElement.scrollIntoView({ block: 'nearest' })
     })
-    const { model, panel, overview, loading } = useRoomTasks({ room: room.id, name: room.name, target: tasks, render,
+    const { model, panel, overview, loading, reviewLinks } = useRoomTasks({ room: room.id, name: room.name, target: tasks, render,
       privateRoom: !group, visible: details && !group && !settings, selectTask, locateTask, showTasks, reference,
       readOnly: data.readOnly, back: !group && backToOverview, close: group ? () => showTasks() : closePanel,
       running: data.running, dispatch: () => compose(),
@@ -1319,17 +1402,6 @@ export function createCrew({ ctx, React, h, t, date, Markdown, createReplyText, 
     function follow() {
       if (sticky.current) latest()
     }
-    useLayoutEffect(() => {
-      const observer = new ResizeObserver(() => {
-        const desktop = shell.current.clientWidth >= 744
-        resize(desktop)
-        if (!group && desktop) toggle(false)
-        follow()
-      })
-      observer.observe(shell.current)
-      observer.observe(thread.current)
-      return () => observer.disconnect()
-    }, [])
     useLayoutEffect(follow, [data.messages.at(-1)?.id, data.tasks, data.queued?.length, data.running, data.draft?.text, data.progress?.name])
     return h('div', { className: 'mb-crew-chat', ref: shell, 'data-narrow-detail': !wide && details || undefined,
       onKeyDown: e => {
@@ -1342,6 +1414,7 @@ export function createCrew({ ctx, React, h, t, date, Markdown, createReplyText, 
             title: label('editGroup'), 'aria-label': label('editGroup'), onClick: () => edit({ kind: 'group' }) },
             members.slice(0, 4).map(bot => h(Face, { key: bot.id, bot, size: 24 })),
             h('small', null, label('count', { count: members.length }))),
+          mobile && h(mobile.Status),
           group && h('button', { type: 'button', className: 'mb-crew-tool', 'data-memory': 'crew-tasks',
             title: taskLabel, 'aria-label': taskLabel, 'aria-haspopup': 'dialog', 'aria-expanded': !!tasks,
             onClick: () => showTasks(!tasks) }, icon('tasks'), badge),
@@ -1358,7 +1431,7 @@ export function createCrew({ ctx, React, h, t, date, Markdown, createReplyText, 
             setAway(!sticky.current)
           } },
           data.messages.length || data.running || data.queued?.length || jump && !jump.failed ? h('div', { className: 'mb-log', role: 'log', onLoadCapture: follow },
-            h(History, { room: room.id, page: data, data, edit, render, showTasks: showTask, jump, locate, follow, reference, quote, question,
+            h(History, { room: room.id, page: data, data, edit, render, showTasks: showTask, jump, locate, follow, reference, quote, question, reviewLinks,
               live: data.running && (data.draft || data.progress || { sender: room.id }) }),
             data.queued?.map(entry => h(Queued, { key: entry.id, entry, room: room.id, readOnly: data.readOnly, quote }))) :
           h('div', { className: 'mb-welcome' },
@@ -1373,7 +1446,7 @@ export function createCrew({ ctx, React, h, t, date, Markdown, createReplyText, 
           !group && h(TaskStatus, { model, showTask, data, away }),
           h(Composer, { room, members, data, field, draft, write, sent: latest, model,
             locating: !!jump?.replyId, answering: !!question }))),
-      panel,
+      panel && h(React.Fragment, { key: taskVisit }, panel),
       !group && (details || tasks) && h(Overview, { room, data, overview, Automations, open, toggle: toggleRow,
         hidden: !details || settings, close: closePanel, settings: () => { focusPanel.current = true; configure(true) } }),
       details && (group || settings) && h(Details, { room, data, members, edit, close: closePanel, noteDraft, setNoteDraft,
@@ -1404,7 +1477,7 @@ export function createCrew({ ctx, React, h, t, date, Markdown, createReplyText, 
     return { ...page, messages, draft: page.draft && animate(page.draft, true) }
   }
 
-  function Panel({ page = 'list', room, focusSearch, renderFactorySlot, Automations, useRoomTasks }) {
+  function Panel({ page = 'list', room, focusSearch, renderFactorySlot, Automations, useRoomTasks, takeTask }) {
     const chat = page === 'chat'
     const { data, error } = useView('cobot', { op: 'crew', action: chat ? 'chat' : 'list',
       ...(chat && { room, limit: 40 }) }, chat ? 2200 : 5000, chat ? merge : undefined)
@@ -1417,11 +1490,11 @@ export function createCrew({ ctx, React, h, t, date, Markdown, createReplyText, 
       if (!data.enabled) return fallback(h('button', { type: 'button', onClick: () => openHub('assistant') }, t('cobotStart')))
       if (chat) {
         const item = find(data.groups, room) || find(data.bots, room)
-        return item ? h(Chat, { key: room, room: item, data, Automations, useRoomTasks, render: renderFactorySlot }) : fallback(t('error.conflict'))
+        return item ? h(Chat, { key: room, room: item, data, Automations, useRoomTasks, takeTask, render: renderFactorySlot }) : fallback(t('error.conflict'))
       }
       return h(Directory, { data, focusSearch })
     }
     return h('section', { className: 'mb mb-crew', lang: t('language'), 'aria-label': label('list') }, content())
   }
-  return { Panel, Face, icon, Connectors, AssistantPermissions, CreateMenu, CreateDialog, BotMenu, RoomAction, tagKey }
+  return { Panel, Overview, useSidebar, Face, icon, Connectors, AssistantPermissions, CreateMenu, CreateDialog, BotMenu, RoomAction, tagKey, taskPreview }
 }

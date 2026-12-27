@@ -8,6 +8,7 @@ import { registerAssignments } from '../client/assignments.js'
 import { createMentions } from '../client/mentions.js'
 import { hasFileMention } from '../src/cobot-mentions.ts'
 import { loadMemoryClient } from '../client/index.js'
+import { createAvatars } from '../client/avatars.js'
 import { createCrew } from '../client/crew.js'
 import { createHub } from '../client/settings.js'
 import { ProjectMemory } from '../src/service.ts'
@@ -188,6 +189,41 @@ test('The sidebar and chat follow saved pet nicknames without sharing other pet 
   }
 })
 
+test('desktop task bubbles route once to the selected room even before the chat mounts', async t => {
+  let plugin, Assistant, selected
+  const window = { dshDesktop: {}, __ModuleLoader__: { load: value => { plugin = value } } }
+  runInNewContext('(' + loadMemoryClient + ')({}, "", () => ({}), () => ({}), null, () => {}, () => {}, null, null, ' +
+    createAvatars + ', ...Array(12), () => ({ Panel: "crew" }), null, null, () => {})', {
+    window, EventTarget, Event, AbortController, clearTimeout, setTimeout,
+  })
+  const ctx = {
+    effect() {}, inject: ([name], mount) => mount(name === 'layout' ? { ...ctx, effect: fn => t.after(fn()) } : ctx),
+    connection: { rpc: { call: async (_, method, args) => {
+      assert.equal(method, 'cobot/pet')
+      return { ok: true, value: args.op === 'sync' ? { available: true, enabled: true } :
+        { enabled: false, open: true, target: 'task', room: 'team', taskId: 'task-2' } }
+    } } },
+    layout: { selectPanel: id => { selected = id } },
+    locale: { bind: () => key => key },
+    slots: {
+      inject: (_, mount) => mount(),
+      register({ name, key }, component) { if (name === 'main' && key === 'dsh-cobot/cobot') Assistant = component },
+    },
+  }
+  plugin.factory(() => ({
+    createElement: (type, props) => ({ type, props }),
+    useSyncExternalStore: (_, read) => read(),
+  })).apply(ctx)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(selected, 'dsh-cobot/cobot')
+  const { type, props } = Assistant({})
+  assert.equal(type, 'crew')
+  assert.equal(props.page, 'chat')
+  assert.equal(props.room, 'team')
+  assert.equal(props.takeTask(), 'task-2')
+  assert.equal(Assistant({}).props.takeTask(), undefined)
+})
+
 test('CoBot alerts only once in the background, use generic copy and return to the chat', () => {
   let plugin, Launcher, selected, focused = false, generation = 1
   const alerts = []
@@ -294,7 +330,7 @@ function sidebar(language) {
       calls.push([method, args.op, args.action, args.room, args.pinned])
       return { ok: true }
     } } },
-    locale: { bind: () => key => dict[key] ?? key },
+    locale: { bind: () => (key, args) => (dict[key] ?? key).replace(/\{(\w+)\}/g, (_, field) => args[field]) },
     slots: {
       inject: (_, mount) => mount(),
       register({ name }, component) { if (name === 'sidebar.session.action') Launcher = component },
@@ -367,6 +403,27 @@ test('the wide sidebar identifies the main assistant without changing its name a
     assert.equal(find(all('cobot-launch')[0], 'mb-main-badge'), undefined)
     assert.equal(all('crew-launch').length, 0)
   }
+})
+
+test('sidebar shows the current private task before chat previews and restores the preview on completion', () => {
+  const { all, render, recent } = sidebar('zh')
+  const entry = recent[1]
+  const summary = () => {
+    render()
+    return all('crew-launch')[1]['aria-description']
+  }
+  Object.assign(entry, { text: '最近的消息', attentionCount: 2 })
+  assert.match(summary(), /2 项待处理$/)
+  Object.assign(entry, { taskState: 'blocked', reviewReason: 'conflict', attentionCount: 1 })
+  assert.match(summary(), /合并受阻 · 合并会产生冲突/)
+  entry.taskState = 'waiting'
+  assert.match(summary(), /等你确认$/)
+  Object.assign(entry, { taskState: 'resuming', attentionCount: 0 })
+  assert.match(summary(), /继续执行中$/)
+  entry.taskState = 'running'
+  assert.match(summary(), / · 执行中$/)
+  delete entry.taskState
+  assert.match(summary(), /最近的消息$/)
 })
 
 test('sidebar filters bots and groups by tag and pins rooms without switching chats', async () => {
@@ -963,7 +1020,7 @@ test('limits and permissions fail closed for mutations', async (t) => {
     await assert.rejects(call('configure', { ...limits, ...invalid }))
   services.sandboxPolicy = { resolve: () => ({ mode: 'read-only' }) }
   assert.equal((await call('settings')).readOnly, true)
-  for (const op of ['assignments', 'assignment']) assert.equal((await call('cobot', { op })).readOnly, true)
+  for (const op of ['assignments', 'assignment', 'taskOverview']) assert.equal((await call('cobot', { op })).readOnly, true)
   await assert.rejects(call('configure', limits))
   await assert.rejects(call('cobot', { op: 'send' }))
   await assert.rejects(call('cobot', { op: 'cancelTask' }))

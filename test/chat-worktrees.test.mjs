@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import { createChat, createReplyText } from '../client/chat.js'
+import { createCrew } from '../client/crew.js'
 import { createTaskCenter } from '../client/task-center.js'
 import { parseReviewDiff } from '../client/review-diff.js'
 import { createTimeline } from '../client/timeline.js'
@@ -36,7 +37,7 @@ async function panel(t, reports, language = 'zh') {
   t.after(() => { globalThis.IntersectionObserver = previous })
   const hooks = new Map()
   const mounted = new Set()
-  const scopes = new Set(['OverviewTasks', 'DispatchTree', 'TaskCenter', 'Archive', 'Assignment', 'Review'])
+  const scopes = new Set(['Overview', 'OverviewTasks', 'DispatchTree', 'DispatchPolicy', 'TaskCenter', 'Archive', 'Assignment', 'Review'])
   let scope = 'chat'
   let index, effects, controls
   function slot() {
@@ -44,8 +45,10 @@ async function panel(t, reports, language = 'zh') {
     mounted.add(key)
     return key
   }
-  const Chat = createChat({
+  const props = {
     createReplyText,
+    openHub: tab => { ui.hub = tab },
+    openCrew: (page, room, target) => { ui.page = page; ui.destination = { room, target } },
     ctx: {
       uiWorkspace: { openSession(id) { ui.opened = id } },
       sessions: {
@@ -68,6 +71,7 @@ async function panel(t, reports, language = 'zh') {
       } } : undefined,
     },
     React: {
+      createContext: () => ({ Provider: ({ children }) => children }),
       useState(initial) {
         const key = slot()
         if (!hooks.has(key)) hooks.set(key, initial)
@@ -93,10 +97,13 @@ async function panel(t, reports, language = 'zh') {
     useView(method, args, interval, merge) {
       if (merge) ui.merge = merge
       if (!method) return {}
+      if (method === 'models') return { data: ui.models }
       ui.requests.push(args)
       assert.equal(args.room, ui.room || 'cobot')
+      if (args.action === 'dispatchPolicy') return { data: { policy: ui.dispatchPolicy ?? null } }
+      if (args.op === 'taskOverview') return { data: ui.summaries }
       if (args.op === 'taskHistory') return { data: ui.history(args) }
-      if (args.op === 'taskWorkspaces') return { data: { workspaces: ui.workspaces || [] } }
+      if (args.op === 'taskWorkspaces') return { data: { workspaces: ui.workspaces || [], bots: ui.bots } }
       return { data: args.op === 'view' ? ui.data : ui.review }
     },
     useAction: () => ({ busy: false, run: async (method, args) => {
@@ -108,7 +115,7 @@ async function panel(t, reports, language = 'zh') {
     async call(method, args) {
       assert.equal(args.room, ui.room || 'cobot')
       const { op, sessionId } = args
-      if (op === 'archiveSessions' || op === 'restoreSessions') {
+      if (op === 'archiveSessions' || op === 'restoreSessions' || op === 'cleanupTask') {
         ui.actions.push(args)
         return ui.sessionResult
       }
@@ -142,16 +149,25 @@ async function panel(t, reports, language = 'zh') {
       if (props?.className === 'mb-activity mb-inline-tasks') ui.inline = props
       if (props?.className === 'mb-center-empty') ui.empty = props
       if (props?.className === 'mb-room-board') ui.board = true
+      if (props?.className === 'mb mb-chat') ui.shell = props
+      if (props?.className === 'mb-overview-current') ui.tree = children.flat(Infinity).join(' ')
       const key = props?.['data-memory']
       if (key) (controls[key] ??= []).push(props)
-      return children.flat(Infinity).filter(Boolean).join(' ')
+      const content = children.flat(Infinity).filter(Boolean).join(' ')
+      if (props?.className === 'mb-dispatch') ui.dispatchTrees.push(content)
+      return content
     },
-  })
+  }
+  const crew = createCrew({ ...props, createCrewForms: () => ({ Access: () => '' }),
+    createMentions: () => ({}), createComposerMenus: () => ({}) })
+  const Chat = createChat({ ...props, crewIcon: crew.icon, Overview: crew.Overview,
+    useSidebar: crew.useSidebar, Automations: { Inline: () => '' } })
   ui.render = async () => {
     index = 0
     mounted.clear()
     effects = []
     controls = {}
+    ui.dispatchTrees = []
     ui.regions = new Map()
     ui.drawer = ui.layer = ui.inline = ui.empty = undefined
     ui.waiting = undefined
@@ -170,8 +186,10 @@ async function panel(t, reports, language = 'zh') {
       dispatch: () => { ui.dispatch = ui.room },
     })
     ui.all = roomTasks?.overview?.all
-    ui.tree = roomTasks?.overview?.tree
-    const text = ui.room ? [ui.all, ui.tree, roomTasks.panel].filter(Boolean).join(' ') : Chat({})
+    ui.reviewLinks = roomTasks?.reviewLinks
+    const sidebar = roomTasks?.overview && props.h(crew.Overview, { room: { id: ui.room, name: 'Review group' },
+      data: ui.data, open: {}, overview: roomTasks.overview, Automations: { Inline: () => '' } })
+    const text = ui.room ? [sidebar, roomTasks.panel].filter(Boolean).join(' ') : Chat({})
     for (const key of hooks.keys()) if (!mounted.has(key)) hooks.delete(key)
     for (const fn of effects) fn()
     await new Promise(resolve => setImmediate(resolve))
@@ -209,8 +227,8 @@ async function panel(t, reports, language = 'zh') {
     ui.control('task-open').onClick()
     return ui.render()
   }
-  ui.click = async key => {
-    const [button] = ui.controls(key)
+  ui.click = async (key, id) => {
+    const button = id ? ui.row(key, id) : ui.controls(key)[0]
     assert.ok(button && !button.disabled, key)
     await button.onClick()
     return ui.render()
@@ -225,6 +243,221 @@ async function panel(t, reports, language = 'zh') {
   await ui.render()
   return ui
 }
+
+test('main chat uses the bot overview and opens the full task center for proposals and assignments', async t => {
+  const ui = await panel(t, { worker: { status: 'running' } })
+  ui.data.tasks.push({ id: 'proposal', title: '确认上线', status: 'ended', stage: 'proposed' },
+    { id: 'done', title: '完成评审', status: 'ended' })
+  ui.control('chat-back').onClick()
+  await ui.render()
+  assert.equal(ui.control('chat-connectors'), undefined)
+  assert.equal(ui.control('chat-automations'), undefined)
+  assert.equal(ui.control('chat-info')['aria-expanded'], false)
+  ui.control('chat-rooms').onClick()
+  assert.equal(ui.page, 'list')
+  ui.control('chat-info').onClick()
+  await ui.render()
+  assert.equal(ui.shell['data-narrow-detail'], true)
+  ui.control('chat-settings').onClick()
+  assert.equal(ui.hub, 'assistant')
+  assert.match(ui.tree, /1 项进行中.*worker/)
+  assert.doesNotMatch(ui.tree, /确认上线|待处理|完成评审/)
+  ui.overviewButton('all').onClick()
+  assert.match(await ui.render(), /全部任务.*确认上线.*worker.*完成评审/)
+  assert.ok(ui.inline)
+  assert.equal(ui.requests.at(-1).op, 'view')
+  ui.control('task-toggle').onClick()
+  await ui.render()
+  assert.ok(ui.drawer)
+  assert.ok(ui.control('task-new'))
+  assert.equal(ui.shell['data-narrow-detail'], undefined)
+  ui.control('chat-back').onClick()
+  await ui.render()
+  assert.equal(ui.overviewButton('all')['aria-expanded'], true)
+  ui.overviewButton('detail').onClick()
+  await ui.render()
+  assert.ok(ui.drawer)
+  ui.control('chat-back').onClick()
+  await ui.render()
+  ui.control('crew-close').onClick()
+  await ui.render()
+  assert.equal(ui.control('chat-info')['aria-expanded'], false)
+  ui.data.enabled = false
+  await ui.render()
+  assert.equal(ui.control('chat-info'), undefined)
+  assert.ok(ui.control('chat-settings'))
+})
+
+test('empty dispatch trees keep manual model choices separate from the chat model and group tasks', async t => {
+  const ui = await panel(t, { worker: {} })
+  ui.control('chat-back').onClick()
+  await ui.render()
+  ui.data.tasks = []
+  ui.data.cobotModel = { provider: 'other', model: 'chat' }
+  const first = { provider: 'a', model: 'fast' }
+  const second = { provider: 'b', model: 'fast' }
+  ui.models = [{ ...first, name: 'Fast' }, { ...second, name: 'Other' }]
+  ui.control('chat-info').onClick()
+  assert.match(await ui.render(), /暂无正在调度的会话/)
+  assert.equal(ui.requests.some(r => r.action === 'dispatchPolicy'), false)
+  const field = (key, index) => ui.control('dispatch-' + key, index)
+  field('policy').onClick()
+  const settings = await ui.render()
+  assert.match(settings, /调度偏好.*节省.*智能.*质量.*可用模型.*已选 2 个/)
+  assert.doesNotMatch(settings, /Fast|Other|均衡|按需选择|质量优先|推理强度|自动升级|先询问你|暂无正在调度的会话/)
+  assert.deepEqual(ui.requests.at(-1), { op: 'crew', action: 'dispatchPolicy', room: 'cobot' })
+  assert.equal(field('auto')['aria-pressed'], true)
+  assert.equal(field('balanced')['aria-pressed'], true)
+  assert.equal(field('upgrade'), undefined)
+  const pool = () => ui.regions.get(field('pool')['aria-controls'])
+  assert.equal(field('pool')['aria-expanded'], false)
+  assert.equal(pool().hidden, true)
+  field('pool').onClick()
+  assert.match(await ui.render(), /Fast.*Other/)
+  assert.equal(field('pool')['aria-expanded'], true)
+  assert.equal(pool().hidden, false)
+  assert.equal(field('model').checked, true)
+  assert.equal(field('model', 1).checked, true)
+  assert.equal(field('save').disabled, false)
+  field('model').onChange()
+  assert.match(await ui.render(), /已选 1 个/)
+  field('pool').onClick()
+  const collapsed = await ui.render()
+  assert.match(collapsed, /可用模型.*已选 1 个/)
+  assert.doesNotMatch(collapsed, /Fast|Other/)
+  field('pool').onClick()
+  await ui.render()
+  assert.equal(field('model').checked, false)
+  assert.equal(field('model', 1).checked, true)
+  field('model').onChange()
+  await ui.render()
+  field('economy').onClick()
+  assert.match(await ui.render(), /已选 2 个/)
+  assert.equal(field('save').disabled, false)
+  await field('save').onClick()
+  await ui.render()
+  assert.equal(field('panel'), undefined)
+  assert.deepEqual(ui.actions, [{ op: 'crew', room: 'cobot', action: 'saveDispatchPolicy', policy: {
+    mode: 'auto', models: [second, first], preference: 'economy',
+  } }])
+  assert.deepEqual(ui.composer.model, ui.data.cobotModel)
+
+  ui.dispatchPolicy = { mode: 'auto', models: [second], preference: 'quality' }
+  await ui.overview('qa')
+  field('policy').onClick()
+  await ui.render()
+  assert.equal(field('panel')['data-owner'], 'qa')
+  assert.equal(field('quality')['aria-pressed'], true)
+  assert.equal(field('pool')['aria-expanded'], false)
+  field('pool').onClick()
+  await ui.render()
+  assert.equal(field('model').checked, false)
+  assert.equal(field('model', 1).checked, true)
+  field('fixed').onClick()
+  await ui.render()
+  for (const key of ['pool', 'model', 'balanced', 'quality', 'economy']) assert.equal(field(key), undefined)
+  assert.equal(field('save').disabled, true)
+  field('single').onChange({ target: { value: JSON.stringify(['a', 'fast']) } })
+  await ui.render()
+  await field('save').onClick()
+  assert.deepEqual(ui.actions.at(-1), { op: 'crew', room: 'qa', action: 'saveDispatchPolicy', policy: {
+    mode: 'fixed', models: [first], preference: 'balanced',
+  } })
+  await ui.enterRoom('group')
+  assert.equal(field('policy'), undefined)
+})
+
+test('smart dispatch follows the whole catalog until edited, including beyond 64 models', async t => {
+  const ui = await panel(t, { worker: {} })
+  ui.models = []
+  await ui.overview('qa')
+  const field = (key, index) => ui.control('dispatch-' + key, index)
+  field('policy').onClick()
+  await ui.render()
+  assert.equal(field('save').disabled, true)
+  const routes = Array.from({ length: 66 }, (_, i) => ({ provider: 'local', model: 'model-' + i }))
+  ui.models = [...routes, routes[0]].map(route => ({ ...route, name: 'Label' }))
+  assert.match(await ui.render(), /已选 66 个/)
+  field('pool').onClick()
+  await ui.render()
+  assert.ok(routes.every((_, i) => field('model', i).checked))
+  field('model', 65).onChange()
+  assert.match(await ui.render(), /已选 65 个/)
+  assert.equal(field('model', 65).disabled, false)
+  field('model', 65).onChange()
+  await ui.render()
+  await field('save').onClick()
+  assert.deepEqual(ui.actions.at(-1).policy, { mode: 'auto', preference: 'balanced', models: routes })
+})
+
+test('an unavailable dispatch model can be replaced or reset without silently falling back', async t => {
+  const ui = await panel(t, { worker: {} }, 'en')
+  ui.dispatchPolicy = { mode: 'fixed', models: [{ provider: 'old', model: 'gone' }], preference: 'balanced' }
+  ui.models = [{ provider: 'other', model: 'gone' }]
+  await ui.overview('qa')
+  ui.control('dispatch-policy').onClick()
+  assert.match(await ui.render(), /old.*gone.*A selected model is unavailable/)
+  assert.equal(ui.control('dispatch-save').disabled, true)
+  ui.control('dispatch-cancel').onClick()
+  await ui.render()
+  assert.deepEqual(ui.actions, [])
+  ui.models = []
+  ui.control('dispatch-policy').onClick()
+  assert.match(await ui.render(), /No models available/)
+  assert.equal(ui.control('dispatch-save').disabled, true)
+  await ui.control('dispatch-reset').onClick()
+  assert.deepEqual(ui.actions, [{ op: 'crew', action: 'saveDispatchPolicy', room: 'qa', policy: null }])
+  ui.readOnly = true
+  await ui.render()
+  assert.equal(ui.control('dispatch-policy').disabled, true)
+})
+
+test('Only the owner board aggregates room summaries and opens the original chat without exposing actions', async t => {
+  const ui = await panel(t, { worker: { status: 'running' } })
+  ui.data.sessionId = 'owner'
+  const dm = { id: 'dm', room: 'qa', roomName: '小测', roomType: 'direct', origin: '7', title: '验证付款',
+    status: 'active', phase: 'awaiting_user', projects: [{ sessionId: 'ds', workspace: 'web', status: 'complete' }] }
+  const team = { ...dm, room: 'team', roomName: '发布群', roomType: 'group', id: 'team-work', title: '发布报告',
+    phase: 'delivered', status: 'ended' }
+  ui.summaries = { tasks: [dm, dm, team, { ...dm, id: 'task', title: '碰撞' }], hasArchive: true }
+  ui.control('task-back').onClick()
+  const initial = await ui.render()
+  assert.equal(initial.match(/验证付款/g)?.length, 1)
+  assert.match(initial, /小测.*验证付款.*查看原对话/)
+  assert.doesNotMatch(initial, /碰撞|发布报告/)
+  assert.equal(ui.control('chat-activity').title, '任务中心 · 1 项进行中 · 1 项待处理')
+  assert.equal(ui.control('task-more', 1), undefined)
+  assert.ok(!ui.checks.some(row => row.includes('ds')))
+  await ui.menu('task-filter')
+  ui.control('task-filter-direct').onClick()
+  assert.match(await ui.render(), /Bot 私聊.*验证付款/)
+  assert.equal(ui.control('task-more'), undefined)
+  ui.control('task-toggle').onClick()
+  assert.deepEqual(ui.destination, { room: 'qa', target: { id: 'dm', origin: '7' } })
+  ui.control('task-unfilter').onClick()
+  ui.control('task-ended').onClick()
+  await ui.render()
+  ui.control('task-search').onChange({ target: { value: '发布群' } })
+  assert.match(await ui.render(), /发布群.*发布报告/)
+  ui.control('task-toggle').onClick()
+  assert.deepEqual(ui.destination, { room: 'team', target: { id: 'team-work', origin: '7' } })
+  ui.history = args => {
+    assert.equal(args.overview, true)
+    return { tasks: [{ ...team, title: '历史报告' }] }
+  }
+  ui.control('task-archived').onClick()
+  assert.match(await ui.render(), /发布群.*历史报告/)
+  assert.equal(ui.control('task-more'), undefined)
+  ui.control('task-toggle').onClick()
+  assert.equal(ui.control('task-restore'), undefined)
+  ui.control('chat-back').onClick()
+  await ui.render()
+  ui.control('chat-info').onClick()
+  await ui.render()
+  ui.overviewButton('all').onClick()
+  assert.doesNotMatch(await ui.render(), /小测|发布群|验证付款|发布报告|历史报告/)
+  assert.deepEqual(ui.actions, [])
+})
 
 test('Bot overview opens and resumes the assignment requiring attention in this room', async t => {
   const ui = await panel(t, { worker: { status: 'running' }, paused: { status: 'paused' } })
@@ -251,7 +484,7 @@ test('Bot overview opens and resumes the assignment requiring attention in this 
   assert.equal(ui.target, 'task')
 })
 
-test('Bot overview scopes review to the flagged assignment and drops it when access is lost', async t => {
+test('Bot overview keeps Git checks in task details and drops the review when access is lost', async t => {
   const ui = await panel(t, { safe: { state: 'changes' }, edited: { state: 'uncommitted' } })
   ui.data.tasks[0].room = 'qa'
   ui.data.tasks[0].phase = 'summarizing'
@@ -265,11 +498,15 @@ test('Bot overview scopes review to the flagged assignment and drops it when acc
   ui.data.readOnly = false
   await ui.render()
   await ui.render()
-  assert.equal(ui.overviewButton('review').disabled, false)
-  ui.overviewButton('review').onClick()
-  assert.match(await ui.render(), /private-change/)
+  assert.equal(ui.overviewButton('review'), undefined)
+  assert.doesNotMatch(ui.tree, /未提交|查看变更|审阅|有变更/)
+  assert.match(ui.tree, /正在汇总结果.*edited 已完成/)
+  ui.overviewButton('detail').onClick()
+  assert.match(await ui.render(), /执行结果.*edited 未提交.*查看变更/)
+  assert.match(await ui.click('review', 'edited'), /private-change/)
   assert.deepEqual(ui.requests.at(-1), { op: 'review', room: 'qa', sessionId: 'edited' })
 
+  ui.target = false
   ui.data.tasks = [{ ...ui.data.tasks[0], room: 'other' },
     { room: 'qa', id: 'other', title: 'Replacement', status: 'active', projects: [] }]
   const missing = await ui.render()
@@ -294,12 +531,16 @@ test('Bot overview counts only completed assignments and names only fully visibl
   ui.data.tasks[0].phase = 'summarizing'
   await ui.overview('qa')
   const partial = await ui.render()
-  assert.match(partial, /正在汇总结果.*工作区 app 3 个会话.*会话 discount 已提交 工作树 work\/discount/)
-  assert.match(partial, /会话 joined 测试通过 集成工作树 work\/joined 来源 receipt \+ discount · 未合入 feature/)
+  assert.match(partial, /正在汇总结果.*工作区 app 3 个会话.*会话 discount 已完成 工作树 work\/discount/)
+  assert.match(partial, /会话 joined 已完成 集成工作树 work\/joined 来源 receipt \+ discount/)
   assert.match(partial, /工作区 board 会话 screen 结果待核验 工作区原目录/)
   assert.deepEqual(ui.controls('workspace').map(b => b.title), ['会话已完成 3/3', '会话已完成 0/1'])
   assert.doesNotMatch(partial, /目标分支|打开会话/)
-  assert.match(await ui.expand('joined'), /目标分支 feature 尚未合入.*打开会话.*查看变更/)
+  const joined = await ui.expand('joined')
+  assert.match(joined, /目标分支 feature.*打开会话/)
+  assert.doesNotMatch(joined, /未合入|已提交|测试通过|查看变更/)
+  assert.equal(ui.controls('review').length, 0)
+  assert.equal(ui.controls('refresh').length, 0)
   assert.match(await ui.expand('screen'), /工作区原目录.*打开会话/)
   await ui.control('activity-project').onClick()
   assert.equal(ui.opened, 'screen')
@@ -318,7 +559,7 @@ test('Bot overview counts only completed assignments and names only fully visibl
   for (const ids of [['receipt'], ['receipt', 'screen'], ['receipt', 'hidden-id'], undefined]) {
     integration.sourceSessionIds = ids
     const hidden = await ui.render()
-    assert.match(hidden, /集成 2 个分支 · 未合入 feature/)
+    assert.match(hidden, /来源 集成 2 个分支/)
     assert.doesNotMatch(hidden, /receipt \+|hidden-id/)
   }
 })
@@ -355,13 +596,13 @@ test('The compact integration row shows a target without suggesting it has lande
   const text = await ui.overview('qa')
   assert.match(text, /Workspace app 3 sessions.*Session check.*Integration worktree work\/check Sources links \+ style/)
   assert.doesNotMatch(text, /Target branch|Tests passed|Merged into/)
-  assert.match(await ui.expand('check'), /Target branch feature Not merged/)
+  assert.match(await ui.expand('check'), /Target branch feature/)
   ui.projects[2].status = 'complete'
   integration.outcome = 'passed'
   ui.projects[2].worktree.decision = 'merged'
   const result = await ui.render()
-  assert.match(result, /Merged into feature/)
-  assert.doesNotMatch(result, /Not merged/)
+  assert.match(result, /Session check Done Integration worktree work\/check/)
+  assert.doesNotMatch(result, /Not merged|Merged into|Tests passed/)
 })
 
 test('An explicit refresh invalidates the cached success before checking a changed integration', async t => {
@@ -370,7 +611,8 @@ test('An explicit refresh invalidates the cached success before checking a chang
   ui.data.tasks[0].room = 'qa'
   ui.data.tasks[0].phase = 'summarizing'
   await ui.overview('qa')
-  assert.match(await ui.expand('joined'), /测试通过/)
+  ui.overviewButton('detail').onClick()
+  assert.match(await ui.render(), /执行结果.*测试通过/)
   joined.retest = true
   const checking = await ui.click('refresh')
   assert.match(checking, /检查中/)
@@ -754,6 +996,49 @@ test('session archive and restore are scoped to private tasks and independent of
   assert.ok(ui.control('task-cleanup'))
 })
 
+test('private task cleanup shows progress, a protected child and the result after archival', async t => {
+  const ui = await panel(t, { pricing: { state: 'included' } })
+  const task = ui.data.tasks[0]
+  Object.assign(task, { room: 'qa', status: 'ended', archivedSessions: 1, canCleanup: true })
+  delete task.projects[0].worktree
+  await ui.overview('qa')
+  ui.overviewButton('all').onClick()
+  await ui.render()
+  ui.control('task-toggle').onClick()
+  await ui.render()
+  async function confirm() {
+    await ui.menu()
+    ui.control('task-cleanup').onClick()
+    await ui.render()
+    return ui.control('task-cleanup-confirm')
+  }
+  let finish
+  ui.sessionResult = new Promise(resolve => { finish = resolve })
+  const pending = (await confirm()).onClick()
+  assert.match(await ui.render(), /正在检查会话和开发资源/)
+  finish({ archived: false, reason: 'child_session', text: '执行会话下还有子会话，任务未归档。' })
+  await pending
+  assert.match(await ui.render(), /子会话.*任务未归档/)
+  assert.equal(ui.control('task-session-result').role, 'status')
+  assert.ok(ui.control('task-back'))
+  assert.deepEqual(ui.actions, [{ room: 'qa', op: 'cleanupTask', taskId: task.id }])
+
+  const retry = await confirm()
+  ui.sessionResult = Promise.reject({ code: 'still_running' })
+  assert.equal(await retry.onClick(), false)
+  await ui.render()
+  assert.equal(ui.failed, 'still_running')
+  assert.equal(ui.control('task-session-result'), undefined)
+
+  ui.sessionResult = { archived: true, text: '任务已归档，对话和任务记录已保留。' }
+  await (await confirm()).onClick()
+  ui.data.tasks = []
+  ui.data.hasArchive = true
+  assert.match(await ui.render(), /任务已归档/)
+  assert.equal(ui.control('task-back'), undefined)
+  assert.ok(ui.control('task-archived'))
+})
+
 test('Room task centers isolate counts, search, references, controls and archives', async t => {
   const ui = await panel(t, { seed: { status: 'running' } })
   const group = { id: 'group-task', room: 'team', title: 'Check forms', origin: '18', status: 'active',
@@ -809,6 +1094,56 @@ test('Room task centers isolate counts, search, references, controls and archive
   const main = await ui.render()
   assert.match(main, /Main only/)
   assert.doesNotMatch(main, /Check forms|Private only/)
+})
+
+test('private task cards, details and the overview distinguish merge blockers from questions', async t => {
+  const ui = await panel(t, { check: { state: 'clean' } })
+  const task = ui.data.tasks[0]
+  Object.assign(task, { room: 'qa', title: 'Check forms', phase: 'awaiting_user', canReference: true,
+    question: 'Which form?', reviewReason: 'conflict' })
+  for (const view of [() => ui.overview('qa'), () => ui.enterRoom('qa', true, true), () => ui.enterRoom('qa', task.id, true)]) {
+    const text = await view()
+    assert.match(text, /合并受阻.*合并会产生冲突/)
+    assert.doesNotMatch(text, /等你回复|回到聊天|Which form/)
+    assert.equal(ui.overviewButton('answer'), undefined)
+  }
+  task.reviewReason = 'wrongBranch'
+  assert.match(await ui.render(), /核对任务工作树的 work\/check 分支和原工作区的 feature 分支/)
+  Object.assign(task, { phase: 'executing', resuming: true })
+  assert.match(await ui.render(), /继续执行中/)
+  assert.doesNotMatch(await ui.overview('qa'), /合并受阻|核对任务工作树/)
+  assert.match(ui.tree, /继续执行中/)
+})
+
+test('mark complete is confirmed only for an eligible private task and never merges or cleans it', async t => {
+  const ui = await panel(t, { check: { state: 'changes' } })
+  const task = ui.data.tasks[0]
+  Object.assign(task, { room: 'qa', title: 'Check forms', phase: 'awaiting_user', canReference: true })
+  await ui.enterRoom('qa', task.id, true)
+  assert.equal(ui.control('task-finish'), undefined)
+  task.canFinish = true
+  await ui.enterRoom('qa', task.id, false)
+  assert.equal(ui.control('task-finish'), undefined)
+  await ui.enterRoom('qa', true, true)
+  await ui.menu()
+  assert.equal(ui.control('task-finish'), undefined)
+  assert.match(await ui.enterRoom('qa', task.id, true), /标记已完成/)
+  ui.control('task-finish').onClick()
+  assert.match(await ui.render(), /分支、工作树和对话都会保留，不会合并代码.*确认完成/)
+  ui.control('task-dismiss').onClick()
+  await ui.render()
+  assert.equal(ui.control('task-finish-confirm'), undefined)
+  assert.deepEqual(ui.actions, [])
+  ui.control('task-finish').onClick()
+  task.canFinish = false
+  await ui.render()
+  assert.equal(ui.control('task-finish-confirm'), undefined)
+  task.canFinish = true
+  await ui.enterRoom('qa', task.id, true)
+  ui.control('task-finish').onClick()
+  await ui.render()
+  await ui.control('task-finish-confirm').onClick()
+  assert.deepEqual(ui.actions, [{ op: 'crew', action: 'finishTask', taskId: task.id, room: 'qa' }])
 })
 
 test('task center and private overview share explicit reply and report retry capabilities', async t => {
@@ -1009,26 +1344,39 @@ test('Workspaces fold independently and group dependent branches', async t => {
   assertPassiveTree(ui)
 })
 
-test('A file preview opens the matching review without bypassing the merge confirmation', async t => {
-  const ui = await panel(t, { edit: { state: 'changes', path: '/lab/worktrees/a', stats: {
+test('Dispatch trees keep execution and location separate from review and file details', async t => {
+  const ui = await panel(t, { edit: { state: 'changes', path: '/lab/worktrees/a', sourceDirty: true, stats: {
     files: 1, additions: 3, deletions: 1, entries: [{ name: 'src/ui.js', additions: 3, deletions: 1 }],
   } } })
   const row = await ui.render()
-  assert.match(row, /1 个文件.*\+3.*−1/)
-  assert.doesNotMatch(row, /src\/ui\.js|\/lab\/worktrees/)
-  assert.match(await ui.expand('edit'), /src\/ui\.js.*\+3.*−1.*\/lab\/worktrees\/a/)
+  assert.match(row, /执行结果.*edit 有变更.*查看变更/)
+  assert.doesNotMatch(row, /src\/ui\.js|\/lab\/worktrees|个文件|\+3|−1/)
+  await ui.expand('edit')
+  const [tree] = ui.dispatchTrees
+  assert.match(tree, /工作区 app.*工作树 work\/edit 已完成.*\/lab\/worktrees\/a/)
+  assert.doesNotMatch(tree, /查看变更|有变更|个文件|\+3|−1|src\/ui\.js|未提交|最新提交/)
+  assert.equal(ui.controls('file').length, 0)
   ui.review = { canMerge: true, diff: '+change', revision: 'abc' }
-  await ui.click('file')
+  await ui.click('review', 'edit')
   assert.deepEqual(ui.requests.at(-1), { op: 'review', room: 'cobot', sessionId: 'edit' })
   await ui.click('merge')
   assert.deepEqual(ui.actions, [])
+
+  Object.assign(ui.data.tasks[0], { room: 'qa', phase: 'awaiting_user' })
+  await ui.overview('qa')
+  await ui.expand('edit')
+  assert.match(ui.tree, /等你回复.*工作区 app.*会话 edit 已完成 工作树 work\/edit/)
+  assert.doesNotMatch(ui.tree, /查看变更|有变更|个文件|\+3|−1|src\/ui\.js|未提交|最新提交/)
+  assert.equal(ui.controls('review').length, 0)
+  assert.equal(ui.controls('file').length, 0)
+  assert.equal(ui.controls('refresh').length, 0)
 })
 
 test('Read-only worktrees share checks and open their report without management controls', async t => {
   const ui = await panel(t, { search: { state: 'clean', canClean: true, sourceDirty: true }, pet: { state: 'clean' } })
   const card = await ui.render()
-  assert.match(card, /原工作区有未提交的修改.*无变更/)
-  assert.doesNotMatch(card, /待审阅|查看变更|集成所选变更/)
+  assert.match(card, /工作树 work\/search 已完成.*执行结果.*无变更/)
+  assert.doesNotMatch(card, /原工作区有未提交的修改|待审阅|查看变更|集成所选变更/)
   await ui.expand('search')
   await ui.click('report')
   assert.equal(ui.opened, 'search')
@@ -1048,7 +1396,8 @@ test('Completed and running worktrees show their status without branch controls'
     active: { status: 'running' }, old: { tree: { cleaned: true } },
   }, 'en')
   assert.match(await ui.expand('snapshot'), /Local snapshot/)
-  assert.match(await ui.expand('c'), /Depends on.*work\/a.*Uncommitted changes.*In original branch.*Status unavailable/)
+  assert.match(await ui.expand('c'), /Depends on.*work\/a.*Results.*Uncommitted changes.*In original branch.*Status unavailable.*Worktree removed/)
+  assert.doesNotMatch(ui.dispatchTrees[0], /Uncommitted changes|Status unavailable|Worktree removed|View changes/)
   assert.equal(ui.checks.length, 7)
   await ui.expand('active')
   assertPassiveTree(ui)
@@ -1064,7 +1413,7 @@ test('A steer can hide a summary without hiding the reviewed commit or splitting
   assert.match(view, /提醒我明天检查.*请打开任务会话查看。.*会话已完成 1\/2/)
   ui.review = { canMerge: true, diff: '+csv', revision: 'reviewed' }
   await ui.expand('csv')
-  await ui.click('review')
+  await ui.click('review', 'csv')
   await ui.click('merge')
   assert.equal(ui.actions.length, 0)
   await ui.click('confirm')
@@ -1073,11 +1422,12 @@ test('A steer can hide a summary without hiding the reviewed commit or splitting
 
 test('Missing evidence never bypasses Git status or the reviewed merge verdict', async t => {
   const ui = await panel(t, { mail: { state: 'changes' }, csv: { state: 'wrongBranch', status: 'ended' } })
-  assert.match(await ui.render(), /分支不一致.*保存改动.*work\/csv.*feature.*恢复.*刷新/)
+  assert.match(await ui.render(), /执行结果.*csv 分支不一致/)
+  assert.doesNotMatch(ui.dispatchTrees[0], /分支不一致|查看变更|请先保存改动/)
   assert.equal(ui.controls('integrate').length, 0)
   ui.review = { canMerge: false, reason: 'wrongBranch' }
   await ui.expand('csv')
-  assert.match(await ui.click('review'), /请先保存改动/)
+  assert.match(await ui.click('review', 'csv'), /请先保存改动.*work\/csv.*feature.*恢复.*刷新/)
   assert.equal(ui.controls('merge').length, 0)
 })
 
@@ -1158,7 +1508,7 @@ test('A failing integration remains inspectable without prompting for manual int
   assertPassiveTree(ui)
   ui.review = { canMerge: false, reason: 'retest' }
   await ui.expand('result')
-  await ui.click('review')
+  await ui.click('review', 'result')
   assert.equal(ui.controls('merge').length, 0)
 })
 
@@ -1539,8 +1889,10 @@ test('Unmerged changes quietly prevent early cleanup without creating an attenti
   ui.control('task-cleanup').onClick()
   assert.match(await ui.render(), /任务记录和对话会保留.*无法还原.*确认整理/)
   assert.deepEqual(ui.actions, [])
+  ui.sessionResult = { archived: false, text: '未能确认所有资源都可以安全清理，任务未归档。' }
   await ui.control('task-cleanup-confirm').onClick()
   assert.deepEqual(ui.actions, [{ room: 'cobot', op: 'cleanupTask', taskId: 'task' }])
+  assert.match(await ui.render(), /任务未归档/)
   delete task.retained
   assert.match(await ui.render(), /已结束 1.*整理任务/)
   assert.equal(ui.control('task-cleanup-confirm'), undefined)
@@ -1620,29 +1972,50 @@ test('owner can review a chat request, inspect and explicitly approve without th
   assert.deepEqual(ui.actions, [{ room: 'cobot', op: 'merge', sessionId: 'filter', revision: 'rev', viaChat: true }])
 })
 
-test('a requested private review uses the existing owner dialog once, never merges from a model request', async t => {
-  const ui = await panel(t, { filter: { state: 'changes' } })
+test('private chat links review local or incoming changes without opening or confirming automatically', async t => {
+  const ui = await panel(t, { filter: { state: 'changes', sourceDirty: true } })
   ui.data.room = 'bot'
-  ui.data.tasks[0].room = 'bot'
-  ui.data.taskPrompt = { id: 3, taskId: 'another', sessionId: 'filter' }
-  ui.review = { canMerge: true, diff: '+filter', revision: 'v1' }
+  const task = ui.data.tasks[0]
+  Object.assign(task, { room: 'bot', canReference: true })
+  ui.review = { canMerge: true, diff: '+filter', sourceDiff: '+local', sourceChangeCount: 1, revision: 'v1' }
   await ui.overview('bot')
-  assert.equal(ui.control('tree-merge'), undefined)
-  ui.data.taskPrompt.taskId = 'task'
-  ui.running = true
+  await new Promise(resolve => setTimeout(resolve, 10))
   await ui.render()
+  assert.equal(ui.reviewLinks({ ...task, id: 'another' }), undefined)
+  assert.equal(ui.reviewLinks({ ...task, canReference: false }), undefined)
+  assert.match(ui.reviewLinks(task), /查看本次变更.*查看原工作区改动/)
   assert.equal(ui.control('tree-merge'), undefined)
-  ui.running = false
-  await ui.render()
-  assert.ok(ui.control('tree-merge'))
+  ui.control('crew-review-source').onClick()
+  assert.match(await ui.render(), /\+local/)
+  assert.equal(ui.control('tree-merge'), undefined)
+  assert.equal(ui.control('tree-discard'), undefined)
+  assert.match(await ui.click('taskChanges'), /\+filter.*保留这些改动/)
   await ui.click('keep')
   assert.equal(ui.control('tree-merge'), undefined)
-  ui.data.taskPrompt.id++
+  ui.reviewLinks(task)
+  ui.control('crew-review').onClick()
   await ui.render()
   await ui.click('merge')
   assert.deepEqual(ui.actions, [])
   await ui.click('confirm')
   assert.deepEqual(ui.actions, [{ room: 'bot', op: 'merge', sessionId: 'filter', revision: 'v1', viaChat: true }])
+  ui.projects[0].worktree.decision = 'merged'
+  await ui.render()
+  assert.equal(ui.reviewLinks(task), undefined)
+})
+
+test('private review links favor the verified combination and honor a specific session request', async t => {
+  const integration = { count: 2, outcome: 'passed', sourceSessionIds: ['first', 'second'] }
+  const ui = await panel(t, { first: { state: 'changes' }, second: { state: 'changes' },
+    combined: { state: 'changes', tree: { integration } } })
+  const task = ui.data.tasks[0]
+  Object.assign(task, { room: 'bot', canReference: true })
+  await ui.overview('bot')
+  assert.equal(ui.reviewLinks(task).match(/查看本次变更/g).length, 1)
+  assert.equal(ui.control('crew-review')['data-session-id'], 'combined')
+  ui.reviewLinks(task, 'second')
+  assert.equal(ui.control('crew-review', 1)['data-session-id'], 'second')
+  assert.equal(ui.reviewLinks(task, 'unrelated'), undefined)
 })
 
 test('early cleanup is a separate owner confirmation in the main chat', async t => {
@@ -1660,7 +2033,7 @@ test('early cleanup is a separate owner confirmation in the main chat', async t 
   assert.equal(ui.control('chat-confirm'), undefined)
 })
 
-test('Completed results open their own sessions and share one branch warning without clearing the pending check', async t => {
+test('Completed sessions keep their own links and pending branch checks stay in results', async t => {
   const ui = await panel(t, {
     pet: { state: 'wrongBranch', sourceDirty: true },
     search: { state: 'wrongBranch', sourceDirty: true },
@@ -1668,20 +2041,18 @@ test('Completed results open their own sessions and share one branch warning wit
   Object.assign(ui.data.tasks[0], { status: 'ended', title: 'pet' })
   Object.assign(ui.data.messages.at(-1), { summary: '已核对启动流程。', details: '检查日志' })
   const card = (await ui.expand('pet')).split('返回看板').at(-1)
-  assert.match(card, /已完成 2\/2.*pet等 2 项工作.*pet.*结果摘要.*已核对启动流程。.*检查日志.*查看结果.*search/)
+  assert.match(card, /已完成 2\/2.*pet等 2 项工作.*pet.*查看结果.*search.*执行结果.*pet 分支不一致.*结果摘要.*已核对启动流程。.*检查日志.*search 分支不一致/)
   assert.equal(card.match(/结果摘要/g).length, 1)
-  assert.equal(card.match(/请先保存改动/g).length, 1)
-  assert.equal(card.match(/原工作区有未提交的修改/g).length, 1)
-  assert.match(card, /2 项工作分支不一致.*work\/pet.*work\/search.*恢复分支后刷新/)
-  assert.doesNotMatch(card, /无变更/)
+  assert.doesNotMatch(ui.dispatchTrees[0], /结果摘要|分支不一致|查看变更|请先保存改动|原工作区有未提交的修改/)
+  assert.doesNotMatch(card, /无变更|原工作区有未提交的修改/)
   assert.equal(ui.control('chat-activity')['aria-label'], '任务中心 · 1 项待处理')
-  assert.equal(ui.controls('review').length, 1)
+  assert.deepEqual(ui.controls('review').map(b => b['data-session-id']), ['pet', 'search'])
   assert.equal(ui.controls('clean').length, 0)
   assert.equal(ui.controls('integrate').length, 0)
   await ui.control('tree-report').onClick()
   assert.equal(ui.opened, 'pet')
   assert.match(await ui.expand('search'), /search.*查看结果/)
-  assert.equal(ui.controls('review').length, 1)
+  assert.equal(ui.controls('review').length, 2)
   await ui.control('tree-report').onClick()
   assert.equal(ui.opened, 'search')
   assert.deepEqual(ui.actions, [])
@@ -1695,7 +2066,7 @@ test('A direct assignment shows its available summary and never presents it as a
   ui.data.messages.at(-1).summary = 'Checked the guide.'
   await ui.expand('docs')
   const detail = async () => (await ui.render()).split('Back to board').at(-1)
-  assert.match(await detail(), /Result summary.*Checked the guide\..*View result/)
+  assert.match(await detail(), /View result.*Results.*Result summary.*Checked the guide\./)
   await ui.control('activity-project').onClick()
   assert.equal(ui.opened, 'docs')
   ui.projects[0].status = 'ended'
@@ -1798,9 +2169,91 @@ test('Finished work without an original chat can start a new brief, without gues
   ui.control('task-assign-cobot').onClick()
   assert.match(await ui.render(), /找不到可引用的原对话/)
   assert.ok(ui.control('task-submit').disabled)
+  assert.equal(ui.control('task-workspace').value, 'app')
+  ui.control('task-workspace').onChange({ target: { value: '' } })
   ui.control('task-brief').onChange({ target: { value: '检查帮助文档' } })
   await ui.render()
   await ui.control('task-submit').onClick()
   assert.equal(ui.actions[0].op, 'send')
   assert.equal(ui.actions[0].taskId, undefined)
+})
+
+test('A handoff links to its session and can be reassigned without copying its transcript into the request', async t => {
+  const ui = await panel(t, { seed: { status: 'running' } })
+  ui.data.tasks = [{ id: 'task', origin: '2', stage: 'proposed', status: 'ended', title: '下载名单',
+    summary: '目标：实现 CSV 下载\n已尝试：接口已通过测试', updated: 10, projects: [],
+    handoff: { sessionId: 'original', workspace: 'api' } }]
+  ui.workspaces = [{ id: 'api', title: 'Backend' }, { id: 'web', title: 'Frontend' }]
+  ui.bots = [{ id: 'designer', name: '设计助手', workspaces: [ui.workspaces[1]] }]
+  assert.match(await ui.render(), /打开原会话/)
+  await ui.control('task-origin').onClick()
+  assert.equal(ui.opened, 'original')
+  ui.control('task-assign-cobot').onClick()
+  await ui.render()
+  assert.equal(ui.control('task-assignee').value, '')
+  assert.equal(ui.control('task-workspace').value, 'api')
+  assert.ok(!ui.control('task-submit').disabled)
+  ui.control('task-assignee').onChange({ target: { value: 'designer' } })
+  const dialog = (await ui.render()).split('执行助手').at(-1)
+  assert.match(dialog, /Frontend/)
+  assert.doesNotMatch(dialog, /Backend/)
+  assert.ok(ui.control('task-submit').disabled)
+  await ui.control('task-submit').onClick()
+  assert.deepEqual(ui.actions, [])
+  ui.control('task-workspace').onChange({ target: { value: 'web' } })
+  await ui.render()
+  assert.ok(!ui.control('task-submit').disabled)
+  await ui.control('task-submit').onClick()
+  const [{ requestId, ...request }] = ui.actions
+  assert.ok(requestId)
+  assert.deepEqual(request, { room: 'cobot', op: 'delegateTask', taskId: 'task', updated: 10,
+    botId: 'designer', workspace: 'web', text: '' })
+  assert.match(await ui.render(), /已委派给 设计助手/)
+})
+
+test('New tasks can target a Bot with automatic workspace selection, preserving the brief when switching modes', async t => {
+  const ui = await panel(t, { seed: { status: 'running' } }, 'en')
+  ui.workspaces = [{ id: 'app', title: 'App' }]
+  ui.bots = [{ id: 'review', name: 'Reviewer', workspaces: ui.workspaces }]
+  ui.control('task-new').onClick()
+  await ui.render()
+  ui.control('task-brief').onChange({ target: { value: 'Check the docs' } })
+  ui.control('task-assignee').onChange({ target: { value: 'review' } })
+  ui.control('task-mode-workspace').onClick()
+  await ui.render()
+  assert.equal(ui.control('task-workspace').value, 'app')
+  assert.equal(ui.control('task-assignee'), undefined)
+  ui.control('task-mode-cobot').onClick()
+  await ui.render()
+  assert.equal(ui.control('task-workspace').value, '')
+  assert.equal(ui.control('task-assignee').value, 'review')
+  await ui.control('task-submit').onClick()
+  const [{ requestId, ...request }] = ui.actions
+  assert.ok(requestId)
+  assert.deepEqual(request, { room: 'cobot', op: 'delegateTask', botId: 'review', text: 'Check the docs' })
+})
+
+test('A failed task can target a new workspace, but an active assignment only accepts supplements', async t => {
+  const ui = await panel(t, { docs: { status: 'running' } })
+  ui.workspaces = [{ id: 'app', title: 'App' }, { id: 'web', title: 'Web' }]
+  Object.assign(ui.data.tasks[0], { origin: '0', updated: 20 })
+  await ui.render()
+  ui.control('task-assign-cobot').onClick()
+  await ui.render()
+  assert.equal(ui.control('task-workspace'), undefined)
+  ui.control('task-dismiss').onClick()
+  ui.projects[0].status = 'failed'
+  await ui.render()
+  ui.control('task-assign-cobot').onClick()
+  await ui.render()
+  assert.equal(ui.control('task-workspace').value, 'app')
+  assert.ok(ui.control('task-submit').disabled)
+  ui.control('task-brief').onChange({ target: { value: '请重试' } })
+  ui.control('task-workspace').onChange({ target: { value: 'web' } })
+  await ui.render()
+  await ui.control('task-submit').onClick()
+  const [{ requestId, ...request }] = ui.actions
+  assert.ok(requestId)
+  assert.deepEqual(request, { room: 'cobot', op: 'delegateTask', taskId: 'task', updated: 20,
+    workspace: 'web', text: '请重试' })
 })
