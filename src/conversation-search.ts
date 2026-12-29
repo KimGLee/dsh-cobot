@@ -555,14 +555,14 @@ export class History {
     return { records: turns, partial, nextOffset }
   }
 
-  private async coldSearchSize(scope: string, id: string) {
+  private async coldSearchSize(id: string) {
     const metadata = await this.memory.ctx.get('sessionPersistence')?.stat?.(id)
-    // A compressed JSONL file can be small on disk. Its last indexed turn
-    // gives a lower bound even when the query only asks for an early range.
+    // readSession loads the whole log, even across workspace changes. Use
+    // its last indexed turn as a lower bound regardless of search scope or range.
     const last = metadata?.eventCount ?? this.memory.state.db.prepare(
       `SELECT json_extract(metadata, '$.source.end') + 1 AS count
-       FROM segments WHERE session=? AND scope=? ORDER BY first DESC LIMIT 1`
-    ).get(id, scope)?.count
+       FROM segments WHERE session=? ORDER BY first DESC LIMIT 1`
+    ).get(id)?.count
     return { bytes: Number(metadata?.sizeBytes ?? 0), events: Number(last ?? 0) }
   }
 
@@ -648,7 +648,7 @@ export class History {
         // the loaded snapshot, including changes while awaiting cold storage.
         if (!this.authorized(segment, cleanup)) continue
         const live = () => this.memory.ctx.agents.get(id)?.session?.id === id
-        const estimate = cleanup || live() ? undefined : await this.coldSearchSize(scope, id).catch(() => undefined)
+        const estimate = cleanup || live() ? undefined : await this.coldSearchSize(id).catch(() => undefined)
         if (!cleanup && !live()) {
           if (!this.authorized(segment)) continue
           if (!estimate) {

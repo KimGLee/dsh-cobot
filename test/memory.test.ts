@@ -138,6 +138,30 @@ test('conversation search checks the last indexed event even when reading an ear
   await assert.rejects(reader.tool('conversation_search', { sessionRef }), /session_too_large/)
 })
 
+test('conversation search counts the whole cold log across workspace changes', async t => {
+  const { m, chat, scope, services } = setup(t)
+  const other = tempDirectory('other-project-')
+  const large = chat('large'), reader = chat('reader'), otherReader = chat('other-reader', other)
+  large.begin('needle in the original project')
+  large.finish()
+  large.emit('workspace-root/change', { cwd: other })
+  for (let i = 0; i < 100_000; i++) large.emit('plugin:timeline/report', {})
+  large.begin('needle in the new project')
+  large.finish()
+
+  const { session } = large.agent
+  ;(m.ctx.agents as Map<string, Agent>).delete(session.id)
+  const readSession = t.mock.fn()
+  services.sessionPersistence = { stat: async () => ({ sizeBytes: 32 * 1024 * 1024 }) }
+  services.sessionQuery = { readSession }
+  const args = { scope: 'project', sessionRef: ref(scope, session.id), query: 'needle', offset: 0 }
+  const otherRef = ref(m.project(other)!.id, session.id)
+  assert.deepEqual((await reader.tool('conversation_search', { ...args, sessionRef: otherRef })).records, [])
+  await assert.rejects(otherReader.tool('conversation_search', { ...args, sessionRef: otherRef }), /session_too_large/)
+  await assert.rejects(reader.tool('conversation_search', args), /session_too_large/)
+  assert.equal(readSession.mock.callCount(), 0)
+})
+
 test('conversation search continues at the first cold session that did not fit the page', async t => {
   const { m, chat, services } = setup(t)
   const reader = chat('reader')
